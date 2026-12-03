@@ -155,6 +155,7 @@ pub(super) struct Choices {
     pub stream: bool,
     pub soft: bool,
     pub gpu_opt: bool,
+    pub frameharbor_low_memory: bool,
     /// `VICTORY_NVIDIA`: NVIDIA compatibility mode (auto-enabled on NVIDIA GPUs).
     pub nvidia: bool,
     /// Explicit DXGI adapter name for multi-GPU PCs (`VICTORY_D3D12_ADAPTER`);
@@ -213,6 +214,12 @@ pub(super) fn thread_counts(idx: usize) -> (usize, usize) {
     threads_for(idx, logical_cpus())
 }
 
+/// Reserve CPU time for the game and renderer instead of assigning an
+/// asset-loading worker to every logical CPU. This is an opt-in baseline.
+fn frameharbor_storage_workers(logical: usize) -> usize {
+    (logical / 2).clamp(2, 8).min(logical.max(1))
+}
+
 impl Default for Choices {
     fn default() -> Self {
         Choices {
@@ -232,6 +239,7 @@ impl Default for Choices {
             stream: true,
             soft: true,
             gpu_opt: true,
+            frameharbor_low_memory: false,
             nvidia: false,
             adapter: String::new(),
             inplace: 1,
@@ -327,6 +335,7 @@ impl Choices {
         c.stream = on("stream", c.stream);
         c.soft = on("soft", c.soft);
         c.gpu_opt = on("gpu_opt", c.gpu_opt);
+        c.frameharbor_low_memory = on("frameharbor_low_memory", false);
         c.nvidia = match vendor {
             Some(v) => v.is_nvidia(),
             None => on("nvidia", c.nvidia),
@@ -376,6 +385,7 @@ impl Choices {
             ("stream", bit(self.stream)),
             ("soft", bit(self.soft)),
             ("gpu_opt", bit(self.gpu_opt)),
+            ("frameharbor_low_memory", bit(self.frameharbor_low_memory)),
             ("nvidia", bit(self.nvidia)),
             ("adapter", self.adapter.as_str()),
             ("inplace", inplace.as_str()),
@@ -479,6 +489,13 @@ impl Choices {
             set("VICTORY_D3D12_ADAPTER", self.adapter.trim());
         }
         set("VICTORY_FRAME_INTERVAL_MS", &self.cap);
+        if self.frameharbor_low_memory {
+            let workers = frameharbor_storage_workers(logical_cpus()).to_string();
+            set("VICTORY_DSTORAGE_WORKERS", &workers);
+            set("VICTORY_DSTORAGE_PRIORITY", "below");
+            set("VICTORY_FRAMEHARBOR_ADAPTIVE", "1");
+            set("VICTORY_FRAMEHARBOR_SCRATCH_MIB", "4");
+        }
         out.extend(extra(&self.extra));
         out
     }
@@ -500,6 +517,30 @@ pub(super) fn extra(text: &str) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frameharbor_scales_workers_without_oversubscribing_small_cpus() {
+        for (logical, expected) in [(1, 1), (2, 2), (4, 2), (8, 4), (12, 6), (16, 8), (32, 8)] {
+            assert_eq!(frameharbor_storage_workers(logical), expected);
+        }
+    }
+
+    #[test]
+    fn frameharbor_is_opt_in_and_does_not_change_graphics() {
+        let stock = Choices::default().settings(false);
+        let mut enabled = Choices { frameharbor_low_memory: true, ..Choices::default() }.settings(false);
+        assert_eq!(enabled.remove("VICTORY_FRAMEHARBOR_ADAPTIVE").as_deref(), Some("1"));
+        assert_eq!(enabled.remove("VICTORY_FRAMEHARBOR_SCRATCH_MIB").as_deref(), Some("4"));
+        assert_eq!(enabled.remove("VICTORY_DSTORAGE_WORKERS"), Some(frameharbor_storage_workers(logical_cpus()).to_string()));
+        assert_eq!(enabled, stock);
+    }
+
+    #[test]
+    fn explicit_launch_overrides_win_over_frameharbor_defaults() {
+        let c = Choices { frameharbor_low_memory: true, extra: "VICTORY_DSTORAGE_WORKERS=3; VICTORY_FRAMEHARBOR_ADAPTIVE=0".into(), ..Choices::default() };
+        assert_eq!(c.settings(false)["VICTORY_DSTORAGE_WORKERS"], "3");
+        assert_eq!(c.settings(false)["VICTORY_FRAMEHARBOR_ADAPTIVE"], "0");
+    }
 
     /// Every `VICTORY_NAME = 'value'` of play.ps1's code.
     fn script() -> std::collections::BTreeSet<(String, String)> {
@@ -549,6 +590,7 @@ mod tests {
             stream: false,
             soft: false,
             gpu_opt: true,
+            frameharbor_low_memory: true,
             nvidia: true,
             adapter: "NVIDIA GeForce RTX 4070 SUPER".into(),
             inplace: 2,

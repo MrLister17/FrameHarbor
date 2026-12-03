@@ -147,6 +147,7 @@ enum What {
     GpuOpt,
     Inplace,
     Threads,
+    FrameHarborLowMemory,
     Safe,
     Defaults,
     // Game & Tools tab
@@ -223,13 +224,14 @@ const WIDGETS: [Widget; 37] = [
     // --- Performance tab ---
     perf_row(What::Fast, Kind::Switch, "Fast renderer", 84, "The renderer settings measured to save time. Recommended."),
     perf_row(What::Stream, Kind::Switch, "Larger streaming limits", 119, "The game's streaming limits raised from the console's. Recommended."),
-    perf_row(What::Soft, Kind::Switch, "Software page table", 154, "Streams through a page table of ours: no freezes while driving. Recommended."),
+    perf_row(What::Soft, Kind::Switch, "Software page table", 154, "Uses the newer software page table for streaming. The legacy path is available for troubleshooting."),
     perf_row(What::Log, Kind::Switch, "Write a log", 189, "A log of each run in the logs folder."),
     perf_row(What::GpuOpt, Kind::Switch, "Extra GPU optimizations", 224, "Enables full GPU optimizations: port 5 CBVs, ReBAR mapped windows, v14 safe fast-math + native FP16, auto indirect clamp, surgical recomp (mode 2), no-RT GI preset when RT is off, and aggressive barrier joining."),
     perf_row(What::Inplace, Kind::Step, "In-place memory", 259, "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed."),
     perf_row(What::Threads, Kind::Step, "Worker threads", 294, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count."),
-    button(What::Safe, Scope::Tab(Tab::Performance), "SAFE SETTINGS", [42, 370, 312, 36], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
-    button(What::Defaults, Scope::Tab(Tab::Performance), "RESTORE DEFAULTS", [370, 370, 312, 36], "Everything as it is recommended for your GPU. The game's place stays."),
+    perf_row(What::FrameHarborLowMemory, Kind::Switch, "FrameHarbor Low Memory", 329, "Experimental: fewer asset-loading workers, smaller retained scratch buffers, and fewer texture-loading bursts. May increase texture pop-in."),
+    button(What::Safe, Scope::Tab(Tab::Performance), "SAFE SETTINGS", [42, 389, 312, 32], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
+    button(What::Defaults, Scope::Tab(Tab::Performance), "RESTORE DEFAULTS", [370, 389, 312, 32], "Everything as it is recommended for your GPU. The game's place stays."),
     // --- Game & Tools tab ---
     button(What::Browse, Scope::Tab(Tab::Tools), "BROWSE", [572, 106, 110, 40], "Where the game is. Found by itself if this program is in the game's folder."),
     row(What::Prepare, Tab::Tools, Kind::Switch, "Translate and warm before playing", 198, "Does both before every start. Quick when there is nothing new."),
@@ -428,6 +430,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Soft => &mut c.soft,
         What::Log => &mut c.log,
         What::GpuOpt => &mut c.gpu_opt,
+        What::FrameHarborLowMemory => &mut c.frameharbor_low_memory,
         What::Prepare => &mut c.prepare,
         What::SkipIntro => &mut c.skip_intro,
         _ => return None,
@@ -1117,7 +1120,7 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         }
         Tab::Performance => {
             c.text("RENDERER & STREAMING", [42, 62, 640, 20], 13, 700, INK, LINE);
-            c.text("PRESETS", [42, 346, 640, 20], 13, 700, INK, LINE);
+            c.text("PRESETS", [42, 367, 640, 20], 13, 700, INK, LINE);
             c.text("LAUNCH OVERRIDES", [42, 424, 640, 20], 13, 700, INK, LINE);
             c.round_argb([42, 448, 640, 34], 3, 0xff00_0000 | FIELD_RGB);
             c.stroke_round_argb([42, 448, 640, 34], 3, 1.0, BORDER_CRISP_ARGB);
@@ -1864,6 +1867,7 @@ fn act(window: HWND, what: What) {
         What::Safe => {
             with(|s| {
                 let c = &mut s.choices;
+                c.frameharbor_low_memory = false;
                 (c.fast, c.stream, c.soft, c.gpu_opt, c.pc_quality, c.inplace) = (false, false, false, false, false, 0);
             });
             refresh_cache(window);

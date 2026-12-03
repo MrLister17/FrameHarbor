@@ -2,7 +2,8 @@
 
 An educational [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) fork investigating
 streaming stalls and memory use on Windows PCs with 16 GB of RAM. The experimental
-changes are opt-in; no gameplay performance improvement has been verified.
+changes are opt-in; no gameplay performance improvement has been verified. Turn on
+**Performance → FrameHarbor Low Memory** to try the lower-spec profile.
 [What changed and how to build it](docs/frameharbor.md).
 
 ## Upstream: ReVIctory
@@ -505,6 +506,7 @@ offline, DirectStorage, audio) and translates its graphics:
 This is a tree of other people's work with more on top. The history is kept, and
 commits taken from elsewhere name the commit and its author.
 
+- **[ReTerryDavis](https://github.com/ReTerryDavis)** and the **[ReVIctory contributors](https://github.com/ReTerryDavis/ReVIctory/graphs/contributors)**: FrameHarbor builds on ReVIctory's source, streaming work, renderer improvements, and engineering notes.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors:
   the loader, the runtime services, the Direct3D 12 back end and the shader recompiler.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork this

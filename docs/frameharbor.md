@@ -1,0 +1,59 @@
+# FrameHarbor: streaming stalls and memory
+
+This source fork is based on ReVIctory commit
+[`ea1c570`](https://github.com/ReTerryDavis/ReVIctory/commit/ea1c5709c10f5687197fc83d6383726b273fbe7f).
+It preserves the upstream license and notices. It adds no game executables, game
+assets, save files, or gameplay logs. The project's goal is fewer real frame-time
+spikes and less retained memory, not a higher frame-generation counter.
+
+## What changed
+
+- **Slow-request timing.** Reports time spent in the submitted queue, processing,
+  file reads, codecs, waiting for the completion lock, and finishing the request.
+  The residual includes writes, mapping, and other work or waits; it is not a CPU
+  profile. Slow observations are rate-limited to one per second and printed
+  outside the scheduler lock. The profiler does not change request ordering.
+- **Adaptive texture catch-up.** The ordinary texture budget is unchanged.
+  When enabled, the optional triple-budget background burst needs a recent
+  frame-time estimate at or below 40 ms, no low-commit signal, and under 256 MiB
+  of live staging. Explicitly budgeted passes and bakes keep upstream behavior.
+  These checks govern extra work, not whether the game receives a required asset.
+- **Bounded scratch retention.** A worker can borrow an existing source or
+  intermediate scratch buffer. An oversized request still gets the complete
+  buffer it needs, but the large allocation is temporary. A smaller retention
+  limit can increase allocations and page faults. It does not cap total RAM.
+
+The upstream scheduler already implements queues by priority, a limit on
+compressed bytes in flight, and in-order completion; FrameHarbor does not add a
+second scheduler or change that contract.
+
+## Build and enable
+
+On Windows, install the upstream Rust toolchain and Visual Studio C++ Build
+Tools. From the repo root:
+
+```powershell
+cargo build --locked --release -p victory
+```
+
+Use the resulting `target\release\victory.exe` with your own compatible game
+files, keeping your existing binary as a fallback. In the runner's
+**Performance → Launch Overrides**, enable a feature at a time:
+
+| Override | Effect |
+| --- | --- |
+| `VICTORY_FRAMEHARBOR_STREAM_PROFILE=1` | Adds slow streaming request timing to the log when logging is enabled. |
+| `VICTORY_FRAMEHARBOR_ADAPTIVE=1` | Restricts texture catch-up bursts under load. |
+| `VICTORY_FRAMEHARBOR_SCRATCH_MIB=4` | Retains up to 4 MiB per scratch buffer instead of the default 16 MiB. Accepts 0–16. |
+
+Remove an override and restart the runner to revert it. The alternate legacy
+streaming path does not use the source/intermediate scratch cache.
+
+## Verification and limits
+
+Policy unit tests exercise opt-in behavior, overload boundaries, and scratch
+reuse, nesting, and large requests. Synthetic tests cannot prove that an asset
+shows up correctly or that the game runs faster. For a real benchmark, compare
+the same save and route with a warm cache, unchanged graphics, and frame
+generation off. Track stalls over 500 ms, peak process commit, peak working set,
+and missing or late assets. Do not treat isolated FPS readings as 1% lows.

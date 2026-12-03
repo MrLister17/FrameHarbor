@@ -8,6 +8,9 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+#[path = "frameharbor_budget.rs"]
+mod frameharbor_budget;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::resource::RootIndexedView;
@@ -3571,7 +3574,20 @@ impl State {
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        static FRAMEHARBOR_GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let guard = *FRAMEHARBOR_GUARD.get_or_init(|| {
+            std::env::var_os("VICTORY_FRAMEHARBOR_ADAPTIVE").is_some_and(|v| v == "1")
+        });
+        // Leave bakes, explicitly requested uploads and their existing budgets alone.
+        // Sample every ordinary pass so disabling the burst doesn't stop frame tracking.
+        let limits = (guard && !baking && asked.is_none() && PASS_BUDGET.get().is_none()).then(|| {
+            (frame_ms(frame, now), crate::commit::low(), crate::texture::live_staging_bytes())
+        });
+        let (per_frame, span) = if frameharbor_budget::burst(catchup, on_time, limits) {
+            (per_frame * 3, span * 3)
+        } else {
+            (per_frame, span)
+        };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)

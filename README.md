@@ -1,4 +1,11 @@
-# ReVIctory
+# FrameHarbor
+
+An educational [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) fork investigating
+streaming stalls and memory use on Windows PCs with 16 GB of RAM. The experimental
+changes are opt-in; no gameplay performance improvement has been verified.
+[What changed and how to build it](docs/frameharbor.md).
+
+## Upstream: ReVIctory
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that
 runs an Xbox Series title natively on Windows from files you supply yourself. This

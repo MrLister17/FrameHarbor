@@ -21,6 +21,9 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[path = "frameharbor_scratch.rs"]
+mod frameharbor_scratch;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
@@ -1031,6 +1034,65 @@ fn cost(request: &Request) -> u64 {
     read + u64::from(request.destination_size) * per_byte / 1000
 }
 
+thread_local! {
+    static FRAMEHARBOR_DECODE_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn frameharbor_profile() -> bool {
+    static PROFILE: OnceLock<bool> = OnceLock::new();
+    *PROFILE.get_or_init(|| std::env::var_os("VICTORY_FRAMEHARBOR_STREAM_PROFILE").is_some_and(|v| v == "1"))
+}
+
+fn frameharbor_decode<T>(f: impl FnOnce() -> T) -> T {
+    let began = frameharbor_profile().then(std::time::Instant::now);
+    let result = f();
+    if let Some(began) = began {
+        FRAMEHARBOR_DECODE_NS.with(|ns| {
+            ns.set(ns.get().saturating_add(began.elapsed().as_nanos() as u64));
+        });
+    }
+    result
+}
+
+fn frameharbor_slow(
+    job: &Job,
+    began: std::time::Instant,
+    processing: std::time::Duration,
+    read_ns: u64,
+    lock_wait: std::time::Duration,
+    finish: std::time::Duration,
+) {
+    // Report at most once a second across all workers, outside the queue lock.
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+    let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    if NEXT_MS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        (now >= next).then_some(now.saturating_add(1000))
+    }).is_err() {
+        return;
+    }
+    let queue = job.note.submitted.and_then(|submit| began.checked_duration_since(submit));
+    let ms = |span: std::time::Duration| span.as_secs_f64() * 1e3;
+    let decode_ns = FRAMEHARBOR_DECODE_NS.get();
+    let read = std::time::Duration::from_nanos(read_ns);
+    let decode = std::time::Duration::from_nanos(decode_ns);
+    tracing::info!(
+        target: "frameharbor",
+        queue_id = job.lane,
+        sequence = job.seq,
+        source_bytes = job.request.source_size,
+        destination_bytes = job.request.destination_size,
+        queue_ms = ?queue.map(ms),
+        processing_ms = ms(processing),
+        read_ms = ms(read),
+        decode_ms = ms(decode),
+        other_processing_ms = ms(processing.saturating_sub(read).saturating_sub(decode)),
+        completion_lock_wait_ms = ms(lock_wait),
+        finish_ms = ms(finish),
+        "FrameHarbor: slow streaming request"
+    );
+}
+
 fn work(scheduler: &'static Scheduler) {
     if workers_below() {
         // SAFETY: this thread's own priority.
@@ -1054,7 +1116,12 @@ fn work(scheduler: &'static Scheduler) {
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         READ_NS.set(0);
+        let profile = frameharbor_profile();
+        if profile {
+            FRAMEHARBOR_DECODE_NS.set(0);
+        }
         let result = execute(&job.request);
+        let processing = profile.then(|| started.elapsed());
         let read_ns = READ_NS.get();
         reading.end();
         walls_request(&job.request, &result, started);
@@ -1062,13 +1129,30 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        let before_lock = profile.then(std::time::Instant::now);
         lanes = scheduler.lock();
+        let before_finish = profile.then(std::time::Instant::now);
         lanes.finish(&job, result);
+        let finish = before_finish.map(|t| t.elapsed());
         lanes.count(&job, started, read_ns);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        if let (Some(processing), Some(before_lock), Some(before_finish), Some(finish)) =
+            (processing, before_lock, before_finish, finish)
+        {
+            let lock_wait = before_finish.duration_since(before_lock);
+            let queue_wait = job.note.submitted.and_then(|t| started.checked_duration_since(t));
+            let threshold = std::time::Duration::from_millis(100);
+            if processing >= threshold || lock_wait >= threshold || finish >= threshold
+                || queue_wait.is_some_and(|wait| wait >= threshold)
+            {
+                drop(lanes);
+                frameharbor_slow(&job, started, processing, read_ns, lock_wait, finish);
+                lanes = scheduler.lock();
+            }
+        }
     }
 }
 
@@ -1480,7 +1564,7 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
+        if trace() > 0 || stream_log::on() || frameharbor_profile() {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
@@ -1855,7 +1939,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             source
         };
         into_destination(request, size, |out| match tables {
-            Some(tables) => bcpack::decode(bc, &source, out, tables)
+            Some(tables) => frameharbor_decode(|| bcpack::decode(bc, &source, out, tables))
                 .map(|()| out.len())
                 .map_err(|e| fail(INVALID_DATA, &e.to_string())),
             None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
@@ -1877,7 +1961,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         // The console's order: zlib first, then BCPack.
         let unpack = |source: &[u8]| {
             into_destination(request, size, |out| match tables {
-                Some(tables) => bcpack::decode(bc, source, out, tables)
+                Some(tables) => frameharbor_decode(|| bcpack::decode(bc, source, out, tables))
                     .map(|()| out.len())
                     .map_err(|e| fail(INVALID_DATA, &e.to_string())),
                 None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
@@ -1905,6 +1989,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    frameharbor_decode(|| inflate_inner(source, out))
+}
+
+fn inflate_inner(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -2023,19 +2111,14 @@ fn with_source<R>(
 
 /// Runs `f` on `len` bytes of this thread's buffer `buffer` (what they hold
 /// is left from before). A buffer is kept between requests up to
-/// `SCRATCH_KEPT` bytes: a fresh one of a few MB costs its allocation and,
+/// 16 MiB by default: a fresh one of a few MB costs its allocation and,
 /// as the host maps such blocks anew each time, a page fault per 4 KiB.
 fn scratch<R>(buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    const SCRATCH_KEPT: usize = 16 << 20;
-    buffer.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut kept) if len <= SCRATCH_KEPT => {
-            if kept.len() < len {
-                kept.resize(len, 0);
-            }
-            f(&mut kept[..len])
-        }
-        _ => f(&mut vec![0; len]),
-    })
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        frameharbor_scratch::limit_from_mib(std::env::var("VICTORY_FRAMEHARBOR_SCRATCH_MIB").ok().as_deref())
+    });
+    frameharbor_scratch::with_scratch(buffer, len, limit, f)
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.

@@ -6,6 +6,15 @@ It preserves the upstream license and notices. It adds no game executables, game
 assets, save files, or gameplay logs. The project's goal is fewer real frame-time
 spikes and less retained memory, not a higher frame-generation counter.
 
+## Target hardware
+
+Windows 11, Ryzen 5 5500X3D (12 logical threads), RX 9070 GRE (12 GB VRAM),
+and 16 GB DDR4. The profile assigns six DirectStorage workers on that CPU
+and leaves graphics choices up to the user. For a baseline use Series S,
+the native upscaler, a 30 FPS cap, and frame generation off. Keep the
+software page table on unless comparing the legacy streaming path. These
+are baseline choices, not a claim that 30 FPS has been achieved.
+
 ## What changed
 
 - **Slow-request timing.** Reports time spent in the submitted queue, processing,

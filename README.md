@@ -6,6 +6,11 @@ changes are opt-in; no gameplay performance improvement has been verified. Turn 
 **Performance → FrameHarbor Low Memory** to try the lower-spec profile.
 [What changed and how to build it](docs/frameharbor.md).
 
+**FrameHarbor target PC:** Windows 11 · Ryzen 5 5500X3D · Radeon RX 9070 GRE
+(12 GB VRAM) · 16 GB DDR4. The development goal is steady 30 real FPS with
+fewer streaming freezes, without increasing peak memory use. It is not yet
+a measured result for this PC.
+
 ## Upstream: ReVIctory
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that
@@ -18,7 +23,7 @@ automatically when an NVIDIA GPU is detected.
 > of the game. The project is not affiliated with or endorsed by the game's developer
 > or publisher.
 
-- [Status](#status)
+- [Upstream benchmarks](#upstream-benchmarks)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [The launcher](#the-launcher)
@@ -36,11 +41,14 @@ automatically when an NVIDIA GPU is detected.
 
 ---
 
-## Status
+## Upstream benchmarks
+
+These results are from ReVIctory on the hardware below. They are not
+FrameHarbor results or a performance estimate for the target PC.
 
 *As of 2026-12-02.*
 
-### AMD (Primary target)
+### AMD (upstream test rig)
 
 Measured on Ryzen 9 9950X3D, 64 GB RAM, Radeon RX 9070 XT (16 GB), internal NVMe SSD,
 Series X profile (2560×1440 rendered, 3840×2160 output), default presets (`-Fast`,

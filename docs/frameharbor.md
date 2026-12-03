@@ -60,7 +60,10 @@ cargo build --locked --release -p victory
 ```
 
 Use the resulting `target\release\victory.exe` with your own compatible game
-files, keeping your existing binary as a fallback. In the runner's
+files, keeping your existing binary as a fallback. The rebuilt launcher and
+in-game FPS caption show **FrameHarbor**. The output file remains named
+`victory.exe` for compatibility with the build scripts and launchers.
+In the runner's
 **Performance** tab, turn on **FrameHarbor Low Memory**. The profile uses about
 half the detected logical CPUs for DirectStorage (at most eight, six on a 12-thread
 CPU), runs those workers below normal priority, enables adaptive catch-up, and

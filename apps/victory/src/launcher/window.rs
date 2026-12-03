@@ -1,7 +1,7 @@
 //! The launcher's window, drawn by us (GDI+ for artwork, translucent dusk-plum
 //! layers, and vector shapes; GDI for ClearType text). Styled after GTA VI's
 //! native Settings & Pause UI over the Vice City waterfront illustration, with
-//! the GTA VI-styled ReVIctory emblem centered on Home and a persistent bottom
+//! the FrameHarbor wordmark centered on Home and a persistent bottom
 //! launch dock with Play on the right.
 
 use std::ffi::c_void;
@@ -53,9 +53,9 @@ const TOP_H: i32 = 52;
 const BOTTOM_Y: i32 = 560;
 const BOTTOM_H: i32 = HEIGHT - BOTTOM_Y;
 
-// Embedded Vice City waterfront background and GTA VI-styled ReVIctory emblem.
+// Embedded waterfront background inherited from ReVIctory.
 const BACKGROUND_BYTES: &[u8] = include_bytes!("../../assets/background.jpg");
-const LOGO_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
+const APP_NAME: &str = "FrameHarbor";
 
 // GTA VI dusk violet-plum palette (matched to the in-game F1 overlay & GTA VI menus).
 // 0xRRGGBB for GDI text; 0xAARRGGBB for GDI+ alpha-blended fills & gradients.
@@ -199,7 +199,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 37] = [
+const WIDGETS: [Widget; 38] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
@@ -249,9 +249,6 @@ const WIDGETS: [Widget; 37] = [
 /// Decoded GDI+ bitmaps kept for the process's life.
 struct Assets {
     background: usize,
-    logo: usize,
-    logo_w: u32,
-    logo_h: u32,
 }
 
 static ASSETS: OnceLock<Assets> = OnceLock::new();
@@ -283,8 +280,7 @@ fn decode_bitmap(bytes: &[u8]) -> (usize, u32, u32) {
 fn assets() -> &'static Assets {
     ASSETS.get_or_init(|| {
         let (background, _, _) = decode_bitmap(BACKGROUND_BYTES);
-        let (logo, logo_w, logo_h) = decode_bitmap(LOGO_BYTES);
-        Assets { background, logo, logo_w, logo_h }
+        Assets { background }
     })
 }
 
@@ -720,30 +716,6 @@ impl Canvas {
         }
     }
 
-    /// Draws the signature GTA VI hollow rose-pink `VI` monogram in the top-left.
-    fn draw_vi_monogram(&self, x: f32, y: f32, h: f32, argb: u32) {
-        let s = DPI.load(Ordering::Relaxed) as f32 / 96.0;
-        let p = |dx: f32, dy: f32| PointF { X: (x + dx * h) * s, Y: (y + dy * h) * s };
-        let v_pts = [
-            p(0.00, 0.00),
-            p(0.28, 0.00),
-            p(0.47, 0.56),
-            p(0.66, 0.00),
-            p(0.94, 0.00),
-            p(0.56, 1.00),
-            p(0.38, 1.00),
-        ];
-        let i_pts = [p(1.04, 0.00), p(1.30, 0.00), p(1.30, 1.00), p(1.04, 1.00)];
-        let mut pen = null_mut();
-        // SAFETY: vector polygon outlines drawn and released here.
-        unsafe {
-            GdipCreatePen1(argb, 1.35 * s, UnitPixel, &mut pen);
-            GdipDrawPolygon(self.graphics, pen, v_pts.as_ptr(), v_pts.len() as i32);
-            GdipDrawPolygon(self.graphics, pen, i_pts.as_ptr(), i_pts.len() as i32);
-            GdipDeletePen(pen);
-        }
-    }
-
     fn image(&self, bitmap: usize, at: [i32; 4]) {
         if bitmap == 0 {
             return;
@@ -797,10 +769,11 @@ fn draw_top_bar(c: &Canvas, s: &State) {
     c.fill_rect_argb([0, 0, WIDTH, TOP_H], TOP_BAR_ARGB);
     c.line_argb(0, TOP_H, WIDTH, TOP_H, 1.0, HAIRLINE_ARGB);
 
-    // Top-left signature hollow rose-pink VI monogram + wordmark.
-    c.draw_vi_monogram(22.0, 15.0, 22.0, 0xee00_0000 | ROSE);
-    c.text("ReVIctory", [62, 12, 78, 28], 15, 700, INK, LINE);
-    c.text(concat!("v", env!("CARGO_PKG_VERSION")), [140, 14, 60, 26], 11, 400, FAINT, LINE);
+    let badge = [22, 12, 33, 28];
+    c.round_argb(badge, 5, 0xff21344a);
+    c.text("FH", badge, 12, 700, TEAL, LINE | DT_CENTER);
+    c.text(APP_NAME, [63, 12, 109, 28], 15, 700, INK, LINE);
+    c.text(concat!("v", env!("CARGO_PKG_VERSION")), [176, 14, 60, 26], 11, 400, FAINT, LINE);
 
     // Top-right GPU vendor & adapter pill (AMD / NVIDIA) left of window controls.
     // Clickable when multiple hardware GPUs are present to switch VICTORY_D3D12_ADAPTER.
@@ -863,7 +836,7 @@ fn draw_top_bar(c: &Canvas, s: &State) {
     }
 }
 
-fn draw_home(c: &Canvas, s: &State, a: &Assets) {
+fn draw_home(c: &Canvas, s: &State) {
     // Subtle top and bottom atmospheric dusk-plum vignettes so chrome and dock blend smoothly.
     c.gradient_v_argb([0, TOP_H, WIDTH, 68], 0x62140c20, 0x00140c20);
     c.gradient_v_argb([0, BOTTOM_Y - 96, WIDTH, 96], 0x00140c20, 0x94140c20);
@@ -884,20 +857,12 @@ fn draw_home(c: &Canvas, s: &State, a: &Assets) {
         );
     }
 
-    // Centered GTA VI-styled ReVIctory logo over the Vice City waterfront.
-    let (draw_w, draw_h) = if a.logo_w > 0 && a.logo_h > 0 {
-        let w = 532i32;
-        let h = ((a.logo_h as f64 * w as f64) / a.logo_w as f64).round() as i32;
-        (w, h)
-    } else {
-        (532, 312)
-    };
-    let lx = (WIDTH - draw_w) / 2;
-    let ly = TOP_H + (BOTTOM_Y - TOP_H - draw_h) / 2 - 26;
-
-    // Gentle dusk-plum depth halo so the white block lettering and gold border pop off the sky.
-    c.radial_glow(WIDTH / 2, ly + draw_h / 2 + 8, draw_w / 2 + 56, draw_h / 2 + 34, 0x481a0e2c);
-    c.image(a.logo, [lx, ly, draw_w, draw_h]);
+    // A native wordmark keeps the fork name readable without the upstream logo.
+    c.radial_glow(WIDTH / 2, 281, 442, 140, 0x7510172b);
+    c.round_argb([223, 207, 706, 146], 18, 0xe5131d30);
+    c.stroke_round_argb([223, 207, 706, 146], 18, 1.0, 0x8f42c9bb);
+    c.text(APP_NAME, [249, 217, 654, 86], 63, 700, INK, LINE | DT_CENTER);
+    c.text("A REVICTORY FORK", [249, 306, 654, 24], 14, 700, TEAL, LINE | DT_CENTER);
 
     // Sleek floating launch-profile pill below the logo.
     if let Some((n, pill)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomeSummary) {
@@ -1491,7 +1456,7 @@ fn draw(c: &Canvas, s: &State) {
     }
 
     match s.tab {
-        Tab::Home => draw_home(c, s, a),
+        Tab::Home => draw_home(c, s),
         Tab::Graphics | Tab::Performance | Tab::Tools => draw_settings_stage(c, s),
     }
 
@@ -1620,7 +1585,7 @@ fn refresh_cache(window: HWND) {
 
 pub(super) fn say(window: HWND, text: &str) {
     // SAFETY: NUL-terminated texts.
-    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide("ReVIctory").as_ptr(), MB_OK | MB_ICONWARNING) };
+    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide(APP_NAME).as_ptr(), MB_OK | MB_ICONWARNING) };
 }
 
 pub(super) fn hide(window: HWND) {
@@ -2165,7 +2130,7 @@ pub(super) fn run() -> Result<()> {
         let (w, h) = (px(WIDTH), px(HEIGHT));
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-        let name = wide("ReVIctory");
+        let name = wide(APP_NAME);
         let window =
             CreateWindowExW(0, class.as_ptr(), name.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), instance, null());
         anyhow::ensure!(!window.is_null(), "the launcher's window could not be made");
@@ -2325,8 +2290,6 @@ mod tests {
         }
         let a = assets();
         assert_ne!(a.background, 0, "embedded background JPEG did not decode");
-        assert_ne!(a.logo, 0, "embedded ReVIctory logo PNG did not decode");
-        assert!(a.logo_w > 200 && a.logo_h > 100);
 
         let dump_dir = std::env::var_os("VICTORY_LAUNCHER_SHOTS").map(std::path::PathBuf::from);
         let sample = Choices {

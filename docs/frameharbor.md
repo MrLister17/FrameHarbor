@@ -61,8 +61,12 @@ cargo build --locked --release -p victory
 
 Use the resulting `target\release\victory.exe` with your own compatible game
 files, keeping your existing binary as a fallback. The rebuilt launcher and
-in-game FPS caption show **FrameHarbor**. The output file remains named
-`victory.exe` for compatibility with the build scripts and launchers.
+in-game FPS caption show **FrameHarbor**. The source build remains named
+`victory.exe` for compatibility with the build scripts and launchers. The
+[Windows preview ZIP](https://github.com/MrLister17/FrameHarbor/releases)
+packages it as `FrameHarbor.exe` with usage notes, license, source commit and
+a separate SHA-256 checksum. The preview is unsigned and does not bundle game
+files. ReVIctory and FrameHarbor currently share their user settings and cache.
 In the runner's
 **Performance** tab, turn on **FrameHarbor Low Memory**. The profile uses about
 half the detected logical CPUs for DirectStorage (at most eight, six on a 12-thread

@@ -1,0 +1,76 @@
+name: FrameHarbor Windows Preview
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'bin/**'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+      - 'scripts/package-frameharbor.ps1'
+      - '.github/workflows/frameharbor-preview.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frameharbor-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.repository == 'MrLister17/FrameHarbor' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 50
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the exact source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Build the release executable
+        run: cargo build --locked --release -p victory
+      - name: Test FrameHarbor logic and ordering
+        run: |
+          cargo test --locked -p victory -p victory-gpu -p victory-hle frameharbor
+          if ($LASTEXITCODE -ne 0) { throw "FrameHarbor tests failed" }
+          cargo test --locked -p victory-hle statuses_complete_in_order_with_the_first_failure
+          if ($LASTEXITCODE -ne 0) { throw "DirectStorage ordering test failed" }
+      - name: Smoke-test and package
+        run: |
+          $helpText = & .\target\release\victory.exe --help | Out-String
+          if ($LASTEXITCODE -ne 0 -or $helpText -notmatch 'Usage:') { throw "Windows executable did not start" }
+          .\scripts\package-frameharbor.ps1 -Commit $env:GITHUB_SHA -OutputDirectory dist
+      - name: Publish a commit-specific preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "preview-$($env:GITHUB_SHA.Substring(0,12))"
+          $zip = "dist/FrameHarbor-win-x64.zip"
+          $checksum = "$zip.sha256"
+          git fetch --no-tags origin main
+          if ($LASTEXITCODE -ne 0) { throw "Cannot verify the current main branch" }
+          if ((git rev-parse FETCH_HEAD).Trim() -ne $env:GITHUB_SHA) {
+            Write-Host "A newer main is available; not publishing an obsolete preview."
+            exit 0
+          }
+          # A rerun must not overwrite a release or reuse a tag for different bytes.
+          gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; not replacing it."
+            exit 0
+          }
+          $notes = "Windows x64 preview built from $env:GITHUB_SHA. Download and extract the ZIP, then open FrameHarbor.exe. This contains the runner only, not game files. Automated checks do not establish gameplay compatibility or FPS."
+          gh release create $tag $zip $checksum --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "FrameHarbor Windows Preview ($($env:GITHUB_SHA.Substring(0,12)))" --notes $notes --prerelease
+          if ($LASTEXITCODE -ne 0) { throw "GitHub release publication failed" }

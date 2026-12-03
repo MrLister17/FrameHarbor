@@ -11,6 +11,11 @@ changes are opt-in; no gameplay performance improvement has been verified. Turn 
 fewer streaming freezes, without increasing peak memory use. It is not yet
 a measured result for this PC.
 
+**Windows preview:** [Releases](https://github.com/MrLister17/FrameHarbor/releases) ·
+[Project roadmap](ROADMAP.md). Download a published preview ZIP, extract it, and
+open `FrameHarbor.exe`. No Rust toolchain is needed just to run the preview.
+It does not include the game.
+
 ## Upstream: ReVIctory
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that

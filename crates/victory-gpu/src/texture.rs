@@ -66,6 +66,7 @@ pub(crate) struct Staging {
     once: std::sync::atomic::AtomicBool,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
+    _prefetch: Option<crate::frameharbor_streaming::Reservation<'static>>,
     /// The title texture's shape, for `crate::texstore`.
     shape: crate::texstore::Shape,
     memory: *const u8,
@@ -2959,6 +2960,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
+    let Ok(prefetch) = crate::frameharbor_streaming::reserve_prefetch(total) else {
+        crate::residency::note_staging_deferred();
+        return None;
+    };
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
@@ -3007,6 +3012,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         parts: Mutex::default(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: total,
+        _prefetch: prefetch,
         shape: desc.shape(),
         memory,
         last: Mutex::default(),

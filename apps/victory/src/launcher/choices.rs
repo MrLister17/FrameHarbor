@@ -586,6 +586,7 @@ impl Choices {
             set("VICTORY_DSTORAGE_PRIORITY", "below");
             set("VICTORY_FRAMEHARBOR_ADAPTIVE", "1");
             set("VICTORY_FRAMEHARBOR_SCRATCH_MIB", "4");
+            set("VICTORY_FRAMEHARBOR_PREFETCH_MIB", "128");
         }
         // Series S mode at the console's own output size, whatever the
         // settings a Series X run saved: larger ones do not start there.
@@ -627,6 +628,7 @@ mod tests {
         let mut enabled = Choices { frameharbor_low_memory: true, ..Choices::default() }.settings(false);
         assert_eq!(enabled.remove("VICTORY_FRAMEHARBOR_ADAPTIVE").as_deref(), Some("1"));
         assert_eq!(enabled.remove("VICTORY_FRAMEHARBOR_SCRATCH_MIB").as_deref(), Some("4"));
+        assert_eq!(enabled.remove("VICTORY_FRAMEHARBOR_PREFETCH_MIB").as_deref(), Some("128"));
         assert_eq!(enabled.remove("VICTORY_DSTORAGE_WORKERS"), Some(frameharbor_storage_workers(logical_cpus()).to_string()));
         assert_eq!(enabled, stock);
     }

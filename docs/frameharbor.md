@@ -47,7 +47,7 @@ The [full upstream credits](../README.md#credits) remain in the README.
 | --- | --- |
 | In [Streaming paths](streaming-paths.md#soft-pages-on-todays-path), waking every worker caused redundant wakeups; starting newer batches sooner did not help when the game retired older batches first. | Keep upstream queue ordering, wake policy and completion contract. Reserve CPU time for the game instead of giving every logical CPU a streaming worker. |
 | In [RX 7900 XTX findings](findings.md#measured-and-not-worth-it), extra page-mapping threads and smaller textures did not improve the measured run. | Do not force resolution, mip quality, or renderer thread count through a low-memory profile. Target competing background streaming work instead. |
-| [Upstream regression notes](findings.md#faults-found-and-what-they-were) describe broken water physics when readback was missing and device loss when a texture could be seen before upload. | Preserve readback, resource ordering, the normal upload budget, and required work. Restrict only the extra texture catch-up burst and retained scratch. |
+| [Upstream regression notes](https://github.com/ReTerryDavis/ReVIctory/blob/ea1c5709c10f5687197fc83d6383726b273fbe7f/docs/findings.md#faults-found-and-what-they-were) describe broken water physics when readback was missing and device loss when a texture could be seen before upload. | Preserve readback, resource ordering, the normal upload budget, and required work. Restrict only the extra texture catch-up burst and retained scratch. |
 | The [commit guard](../crates/victory-gpu/src/commit.rs) already trims disposable caches near the Windows commit limit. | Reuse that signal. Do not raise pagefile size from the preset or introduce a second cache. |
 
 ## Build and enable
@@ -68,21 +68,25 @@ packages it as `FrameHarbor.exe` with usage notes, license, source commit and
 a separate SHA-256 checksum. The preview is unsigned and does not bundle game
 files. ReVIctory and FrameHarbor currently share their user settings and cache.
 In the runner's
-**Performance** tab, turn on **FrameHarbor Low Memory**. The profile uses about
+**Settings → Engine & Memory**, turn on **FrameHarbor Low Memory**. The profile uses about
 half the detected logical CPUs for DirectStorage (at most eight, six on a 12-thread
 CPU), runs those workers below normal priority, enables adaptive catch-up, and
-retains at most 4 MiB per reusable scratch buffer. It does not change graphics or
+retains at most 4 MiB per reusable scratch buffer. It also targets 128 MiB
+of live speculative texture staging across the worker and list paths. Initial
+loads and partial uploads get priority over periodic rechecks of already
+uploaded textures. Required work and explicit budgets are unchanged. It does not change graphics or
 the selected streaming path. The scratch cap applies to the software-page-table
 path; the legacy path already uses temporary buffers. Fewer workers or smaller
 caches can increase texture pop-in or loading time. Turn the preset off to go back.
 
-For diagnosis or to isolate one change, use **Performance → Launch Overrides**.
+For diagnosis or to isolate one change, use **Settings → Engine & Memory → Launch Overrides**.
 Explicit overrides win over the preset:
 
 | Override | Effect |
 | --- | --- |
 | `VICTORY_FRAMEHARBOR_STREAM_PROFILE=1` | Adds slow streaming request timing to the log when logging is enabled. |
 | `VICTORY_FRAMEHARBOR_ADAPTIVE=1` | Restricts texture catch-up bursts under load. |
+| `VICTORY_FRAMEHARBOR_PREFETCH_MIB=128` | Limits live speculative staging to 128 MiB and prioritizes unfinished uploads. One oversized texture may run alone to avoid starvation. Set 0 to disable; nonzero values clamp to 16–1024. This is not a cap on total RAM. |
 | `VICTORY_FRAMEHARBOR_SCRATCH_MIB=4` | Retains up to 4 MiB per scratch buffer instead of the default 16 MiB. Accepts 0–16. |
 
 Remove an override and restart the runner to revert it. The alternate legacy

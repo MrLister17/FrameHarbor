@@ -133,7 +133,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
             && s.once.load(Relaxed)
             && matches!(*s.card.lock().unwrap_or_else(|e| e.into_inner()), super::Card::None)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        // A refused allocation stays eligible for a later pass.
+        let retry = crate::residency::staging_deferred();
+        copy.ahead.store(if retry { NONE } else { LISTED }, Relaxed);
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {

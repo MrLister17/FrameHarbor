@@ -24,8 +24,8 @@ try {
 FRAMEHARBOR WINDOWS PREVIEW
 
 1. Extract this ZIP to a new folder. Double-click FrameHarbor.exe.
-2. In Game & Tools, browse to the executable from your own compatible game files.
-3. In Performance, you can enable FrameHarbor Low Memory. It is experimental.
+2. In Settings > Game & Cache, browse to your own compatible game executable.
+3. In Settings > Engine & Memory, you can enable FrameHarbor Low Memory.
 4. If prompted, choose Warm First. Initial shader preparation can take a while.
    After it completes, choose Play.
 

@@ -57,6 +57,7 @@ pub mod fence;
 pub mod frame;
 #[cfg(windows)]
 pub mod framegen;
+mod frameharbor_streaming;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]

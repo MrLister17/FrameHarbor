@@ -2323,7 +2323,8 @@ impl Queued {
 
 /// Slots due of a [`TextureQueue`], of those looked at before and of the
 /// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+type DueItem = (u64, u32, u64);
+type Due = [Vec<DueItem>; 2];
 
 impl TextureQueue {
     /// The number of a new write ([`TextureQueue::writes`]).
@@ -2581,7 +2582,7 @@ impl TextureQueue {
     /// Single-pass collection of slots due at `frame` (when `collect_due`) and
     /// [`TextureQueue::census`] counts, avoiding scanning `self.slots` twice
     /// per shard on every texture pass piece.
-    fn due_and_census(&self, frame: u64, collect_due: bool, due: &mut Due) -> [u64; 5] {
+    fn due_and_census(&self, frame: u64, collect_due: bool, due: &mut Due, mut idle: Option<&mut Vec<DueItem>>) -> [u64; 5] {
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
         for (&index, w) in &self.slots {
             if w.mapped > 0 {
@@ -2596,7 +2597,12 @@ impl TextureQueue {
                 c[1] += 1;
                 c[4] = c[4].max(frame.saturating_sub(w.written));
                 if collect_due {
-                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                    let item = (w.written, index, w.write);
+                    if let Some(rechecks) = idle.as_deref_mut().filter(|_| w.checked.2 != 0) {
+                        rechecks.push(item);
+                    } else {
+                        due[usize::from(w.looks == 0 && w.mapped == 0)].push(item);
+                    }
                 }
             }
         }
@@ -2609,7 +2615,7 @@ impl TextureQueue {
     #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 5] {
         let mut unused = Due::default();
-        self.due_and_census(frame, false, &mut unused)
+        self.due_and_census(frame, false, &mut unused, None)
     }
 }
 
@@ -2677,14 +2683,23 @@ impl TextureShards {
     fn due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let mut due = Due::default();
         let mut census = [0u64; 5];
+        let mut idle = Vec::new();
+        let prioritize = !crate::texture::BAKING.get() && crate::frameharbor_streaming::prefetch_limit().is_some();
         self.each(|textures| {
-            let c = textures.due_and_census(frame, max != 0, &mut due);
+            let c = textures.due_and_census(frame, max != 0, &mut due, prioritize.then_some(&mut idle));
             for (sum, n) in census.iter_mut().zip(c).take(4) {
                 *sum += n;
             }
             census[4] = census[4].max(c[4]);
         });
-        (TextureQueue::in_order(due, max), census)
+        let active = TextureQueue::in_order(due, max);
+        let ordered = if idle.is_empty() {
+            active
+        } else {
+            let rechecks = TextureQueue::in_order([Vec::new(), idle], max);
+            crate::frameharbor_streaming::prioritize(active, rechecks, max)
+        };
+        (ordered, census)
     }
 }
 

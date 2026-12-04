@@ -3,7 +3,7 @@ name: FrameHarbor Windows Preview
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, frameharbor-preflight]
     paths:
       - 'apps/**'
       - 'crates/**'
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   windows:
-    if: github.repository == 'MrLister17/FrameHarbor' && github.ref == 'refs/heads/main'
+    if: github.repository == 'MrLister17/FrameHarbor' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/frameharbor-preflight')
     runs-on: windows-2025
     timeout-minutes: 50
     permissions:
@@ -53,6 +53,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $helpText -notmatch 'Usage:') { throw "Windows executable did not start" }
           .\scripts\package-frameharbor.ps1 -Commit $env:GITHUB_SHA -OutputDirectory dist
       - name: Publish a commit-specific preview
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

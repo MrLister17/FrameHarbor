@@ -4086,10 +4086,13 @@ impl State {
                     end = End::Piece;
                     break;
                 }
-                let _ = crate::residency::take_staging_deferred();
             }
+            let prefetch = !baking && !tabled && asked.is_none() && PASS_BUDGET.get().is_none();
             let ahead = if to_ahead {
-                crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
+                let _ = crate::residency::take_staging_deferred();
+                crate::frameharbor_streaming::with_prefetch(prefetch, || {
+                    crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
+                })
             } else {
                 None
             };
@@ -4122,7 +4125,7 @@ impl State {
                     // again, unless the host copy may need more.)
                     crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                     let _ = crate::residency::take_staging_deferred();
-                    readable(list, sampled.kind, view);
+                    crate::frameharbor_streaming::with_prefetch(prefetch, || readable(list, sampled.kind, view));
                     crate::texture::PICKING.set(None);
                 }
             }

@@ -3982,6 +3982,21 @@ pub(crate) fn default_view_kind(this: This) -> Option<(u32, u32)> {
     Some((d.format, default_view_dimension(d.dimension, d.depth_or_array_size, d.sample_count)?))
 }
 
+/// A texture's width and height (`None` for buffers).
+#[cfg(windows)]
+pub(crate) fn texture_size(this: This) -> Option<(u64, u32)> {
+    let (_, d) = texture_memory(this)?;
+    Some((d.width, d.height))
+}
+
+/// [`texture_size`] of a texture placed with the description `desc`.
+#[cfg(windows)]
+pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<(u64, u32)> {
+    // SAFETY: 56 bytes in the description's layout (as `placed_bytes`).
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    (d.dimension != BUFFER).then_some((d.width, d.height))
+}
+
 /// [`default_view_kind`]'s dimension of a resource of `dimension` (1D 2, 2D
 /// 3, 3D 4), `layers` deep, of `samples`.
 fn default_view_dimension(dimension: u32, layers: u16, samples: u32) -> Option<u32> {
@@ -4384,6 +4399,67 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     const TEXTURE_2D: u32 = 3;
     (r.desc.dimension == TEXTURE_2D && r.desc.sample_count <= 1)
         .then_some((r.desc.width, r.desc.height, r.desc.format))
+}
+
+/// Whether `this` is a single-mip, single-slice, single-sample 2D RGBA8/BGRA8
+/// render target explicitly created with a linear layout
+/// (`D3D12_TEXTURE_LAYOUT_ROW_MAJOR = 1` or Xbox `Swizzle::LINEAR = 0x100`)
+/// outside write-combined GPU-only pools. Phone photo/selfie and script
+/// screenshot capture targets have this shape so CPU code can read pixels back,
+/// whereas per-frame GPU-only linear render targets live in write-combined
+/// pools or use non-RGBA8 formats.
+#[cfg(windows)]
+pub(crate) fn is_linear_2d_capture_rt(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    const TEXTURE_2D: u32 = 3;
+    const ALLOW_RENDER_TARGET: u32 = 1;
+    const R8G8B8A8_UNORM: u32 = 28;
+    const R8G8B8A8_UNORM_SRGB: u32 = 29;
+    const B8G8R8A8_UNORM: u32 = 87;
+    const B8G8R8A8_UNORM_SRGB: u32 = 91;
+    if r.desc.dimension != TEXTURE_2D
+        || r.desc.sample_count > 1
+        || r.desc.mip_levels != 1
+        || r.desc.depth_or_array_size != 1
+        || r.desc.flags & ALLOW_RENDER_TARGET == 0
+        || !matches!(r.desc.layout, 1 | 0x100)
+        || !matches!(
+            r.desc.format,
+            R8G8B8A8_UNORM | R8G8B8A8_UNORM_SRGB | B8G8R8A8_UNORM | B8G8R8A8_UNORM_SRGB
+        )
+    {
+        return false;
+    }
+    let at = r.data() as usize;
+    at != 0 && !crate::watch::write_combined(at, at.saturating_add(1))
+}
+
+/// Looks up a live render/depth/UAV target placed at `address` that already has
+/// a host GPU texture materialized, returning `(this, host_copy, layout, is_rt)`
+/// while holding `TARGETS_AT` so the resource cannot be dropped concurrently.
+/// Used by `CopyMemoryToMemoryX` when the title copies a GPU-rendered texture
+/// into a CPU staging buffer (e.g. phone photo/selfie readback).
+#[cfg(windows)]
+pub(crate) fn target_copy_at(
+    address: u64,
+) -> Option<(This, std::sync::Arc<HostTexture>, victory_formats::texture::Layout, bool)> {
+    if address == 0 {
+        return None;
+    }
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let this = *targets.get(&address)? as This;
+    let r = resource(this);
+    let copy = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.0.clone();
+    let t = texture_layout(&r.desc)?;
+    let [plane] = &t.planes[..] else {
+        return None;
+    };
+    const ALLOW_RENDER_TARGET: u32 = 1;
+    let is_rt = r.desc.flags & ALLOW_RENDER_TARGET != 0;
+    Some((this, copy, plane.layout.clone(), is_rt))
 }
 
 /// Texture `this`'s console layout (one plane), where it lies in title
@@ -4881,7 +4957,7 @@ mod tests {
                         x ^= x << 17;
                         // (The multiples of 16 stay.)
                         let at = (x as usize % N) & !3 | t;
-                        if at % 16 == 0 {
+                        if at.is_multiple_of(16) {
                             continue;
                         }
                         // Out of the table, then freed; then another there.
@@ -4905,7 +4981,7 @@ mod tests {
                     if state[at].load(SeqCst) != 1 {
                         dead.fetch_add(1, SeqCst);
                     }
-                    stayed += usize::from(at % 16 == 0);
+                    stayed += usize::from(at.is_multiple_of(16));
                     true
                 };
                 if snapshot {

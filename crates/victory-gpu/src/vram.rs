@@ -1113,6 +1113,7 @@ mod tests {
         assert_eq!(plan(budget, 10_300 * MB, 0, 0, 4_096 * MB, 90).most, 0);
         // Over the line but under 95 %: 2.5 s unused.
         assert_eq!(plan(budget, 10_500 * MB, 0, 0, 0, 90).idle_ms, 2_500);
+        assert_eq!(plan(budget, 9_500 * MB, 0, 500 * MB, 0, 85).idle_ms, 2_500);
     }
 
     #[test]

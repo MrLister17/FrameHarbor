@@ -322,6 +322,61 @@ const fn windows() -> bool {
     true
 }
 
+/// Whether indirect executions read the title's arguments directly, without
+/// the clamp pass (`VICTORY_INDIRECT_CLAMP`: `0` or `off` always, `auto` once
+/// past frame 120; `1`, `on` or unset: never, every card).
+///
+/// Direct execution saves the clamp dispatches and their scratch barriers,
+/// but the clamp pass also bounds the records and is the full wait between
+/// the commands that write the arguments and the execution that reads them.
+/// Without it (AMD's default from f6c1302 until this; NVIDIA kept the clamp)
+/// the water surface on an RX 9070 XT kept older frames' waves in blocks that
+/// trailed behind a moving camera; `VICTORY_INDIRECT_CLAMP=1` alone cleared
+/// it. Which of the two the water needs is not known yet.
+fn indirect_clamp_skip() -> bool {
+    static MODE: std::sync::OnceLock<ClampMode> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| clamp_mode(std::env::var("VICTORY_INDIRECT_CLAMP").ok().as_deref())) {
+        ClampMode::Never => true,
+        ClampMode::AfterStartup => crate::frame::current() > 120,
+        ClampMode::Always => false,
+    }
+}
+
+/// When indirect arguments are clamped ([`indirect_clamp_skip`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClampMode {
+    Always,
+    AfterStartup,
+    Never,
+}
+
+/// The clamp mode `VICTORY_INDIRECT_CLAMP` asks for: always, unless named.
+fn clamp_mode(setting: Option<&str>) -> ClampMode {
+    match setting.map(str::trim) {
+        Some("0") | Some("off") => ClampMode::Never,
+        Some("auto") => ClampMode::AfterStartup,
+        _ => ClampMode::Always,
+    }
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::{ClampMode, clamp_mode};
+
+    /// Unset clamps on every card: skipping it lost the water's tile lists
+    /// on AMD.
+    #[test]
+    fn arguments_are_clamped_unless_asked_not_to() {
+        assert_eq!(clamp_mode(None), ClampMode::Always);
+        assert_eq!(clamp_mode(Some("1")), ClampMode::Always);
+        assert_eq!(clamp_mode(Some("on")), ClampMode::Always);
+        assert_eq!(clamp_mode(Some("other")), ClampMode::Always);
+        assert_eq!(clamp_mode(Some(" auto ")), ClampMode::AfterStartup);
+        assert_eq!(clamp_mode(Some("0")), ClampMode::Never);
+        assert_eq!(clamp_mode(Some("off")), ClampMode::Never);
+    }
+}
+
 /// Whether indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=0`: each on its own,
 /// or in windows ([`windows`])).
@@ -349,27 +404,6 @@ const fn windows() -> bool {
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
-/// Whether indirect argument clamping is bypassed (`VICTORY_INDIRECT_CLAMP=0`
-/// always, `auto` once past frame 120 when steady-state pipelines are compiled;
-/// default `1` = always clamp). Eliminates ~280 clamp compute dispatches and
-/// their surrounding scratch UAV barriers per frame when the title's own
-/// argument buffers are trusted.
-fn indirect_clamp_skip() -> bool {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_INDIRECT_CLAMP").ok().as_deref().map(str::trim) {
-        Some("0") | Some("off") => 0,
-        Some("1") | Some("on") => 1,
-        Some("auto") => 2,
-        _ if victory_shader::emit::nvidia_mode() => 1,
-        _ => 2,
-    });
-    match mode {
-        0 => true,
-        2 => crate::frame::current() > 120,
-        _ => false,
-    }
-}
-
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
@@ -378,6 +412,14 @@ fn batches() -> u8 {
         _ => 1,
     })
 }
+
+/// The widest table (in slots) copied when recorded for its unordered
+/// access views (`VICTORY_SNAPSHOT_UAV_TABLES`).
+const UAV_SNAPSHOT_MOST: u32 = 256;
+
+/// Tables copied when recorded for their unordered access views, since the
+/// start.
+static UAV_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
@@ -408,6 +450,11 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// The pixels of each 2x2 quad the title's sample mask keeps (`OMSetSampleMaskX`,
+    /// [`State::set_sample_mask`]), when it leaves some out: draws then take their pipeline's
+    /// masked twin (`crate::pipeline::host_pipeline_masked`). `None`: every pixel.
+    pixel_mask: Option<u32>,
+
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -867,17 +914,12 @@ fn sweep_per_heap() -> bool {
 /// What the heap buffer pass keeps of a view heap, on the heap
 /// ([`crate::descriptor::host::HostHeap`]), so that a heap made where one was
 /// let go starts afresh (codec-d/cool_fox c64fc9b4).
+#[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
-}
-
-impl Default for BufferSweep {
-    fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default() }
-    }
 }
 
 impl<T> HeapRanges<T> {
@@ -1844,6 +1886,27 @@ impl State {
         self.host_args = Default::default();
     }
 
+    /// Masked copies keep the original shaders and PSOs reusable. ReVIctory's
+    /// guarded worker queue builds a twin only when a draw needs it.
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.pixel_mask = victory_shader::emit::quad_pixels(mask);
+    }
+
+    fn graphics_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        let plain = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if self.pixel_mask.is_none() || plain.compute {
+            return Some(plain);
+        }
+        let masked = crate::pipeline::host_pipeline_masked(self.pipeline as This);
+        if masked.is_some() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("experimental vegetation sample mask active (VICTORY_SAMPLE_MASK=0: baseline)"));
+        }
+        // Preserve the guarded compiler workers and their frame budget. Never
+        // force the driver's compiler onto the submitting thread.
+        masked.or(Some(plain))
+    }
+
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
         for &h in heaps {
@@ -1969,10 +2032,8 @@ impl State {
         self.targets_ready = None;
         self.host_targets = Some(now);
         let mut rtvs = Few::<D3D12_CPU_DESCRIPTOR_HANDLE, 8>::default();
-        for entry in views.iter() {
-            if let Some((texture, desc)) = entry {
-                rtvs.push(host.rtv(*texture, desc.as_ref()));
-            }
+        for (texture, desc) in views.iter().flatten() {
+            rtvs.push(host.rtv(*texture, desc.as_ref()));
         }
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
@@ -2167,6 +2228,10 @@ impl State {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        // The pixels of each quad a masked pixel shader keeps (all four without a mask).
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask.unwrap_or(0xf);
         }
         // All of every group, unless the dispatch says otherwise. (A split
         // mesh program's mark says nothing to it: `dispatch_mesh`.)
@@ -2535,6 +2600,9 @@ impl State {
         if self.targets_ready != Some((list_epoch, depth_target_state)) {
             for &t in &self.targets {
                 crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                if crate::resource::is_linear_2d_capture_rt(t as This) {
+                    list.texture_written(t as This);
+                }
             }
             if self.depth != 0 {
                 // A depth texture shaders also write: what they wrote, first.
@@ -3214,17 +3282,53 @@ impl State {
                 return;
             }
         }
+        // Fast path for exact decoration bakes (`Picks::These`): flip any
+        // already-completed upload-ahead slots non-blockingly and check if all
+        // sampled slots are already shown & up to date. Avoids blocking every
+        // bake draw on `texture_pass_here()` and `ahead::wait_idle()` (waiting
+        // for unrelated world texture uploads) when this draw's own slots are
+        // ready — which previously stacked up to 100+ ms inside a single list.
+        let slots_ready = |slots: &[u32]| {
+            slots.iter().all(|&s| heap.handle(s).is_some_and(|h| host.texture_slot_made_from(s, h)))
+        };
+        if let crate::bake::Picks::These(ref slots, _) = picks {
+            host.texture_slots_flip();
+            if slots_ready(slots)
+                && host.texture_slots_due_of(slots, frame + BAKE_AHEAD[0]).is_empty()
+                && !host.texture_news().1
+            {
+                if let crate::bake::Picks::These(_, read) = picks {
+                    list.defer_host(move || crate::bake::submitted(&read));
+                }
+                if bake {
+                    let elapsed = began.elapsed();
+                    BAKED_MS.fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
+                    crate::bake::took(true, elapsed);
+                }
+                if first {
+                    crate::host::aside::texture_pass(std::ptr::from_ref(heap) as usize);
+                }
+                return;
+            }
+        }
         // A bake samples what it picks now: the pass beside the lists ends
-        // its piece and waits until this one is done, the uploads ahead on
-        // their way land (within the bake's time) and their slots show them,
-        // and this pass serves the rest, its uploads in this list.
+        // its piece and waits until this one is done, any pending uploads ahead
+        // needed by this bake land (within the bake's time) and their slots
+        // show them, and this pass serves the rest, its uploads in this list.
         let held = (aside && bake).then(|| {
             let held = crate::host::aside::texture_pass_here();
-            let until = began + std::time::Duration::from_millis(budget.0);
-            let landed = crate::texture::ahead::wait_idle(until);
             host.texture_slots_flip();
-            if !landed {
-                once!("a draw of the title's decoration bake went on before every upload ahead had landed");
+            let need_ahead = match &picks {
+                crate::bake::Picks::These(slots, _) => !slots_ready(slots),
+                _ => true,
+            };
+            if need_ahead {
+                let until = began + std::time::Duration::from_millis(budget.0);
+                let landed = crate::texture::ahead::wait_idle(until);
+                host.texture_slots_flip();
+                if !landed {
+                    once!("a draw of the title's decoration bake went on before every upload ahead had landed");
+                }
             }
             held
         });
@@ -4322,10 +4426,11 @@ impl State {
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role, groups: [u32; 3]) -> bool {
         use crate::ambient::{
-            AIR, ALPHA, DEPTH, LASER_LIST, LASER_MASK, LASER_OUT, LIGHT, LIGHT_CB, LIGHT_COLORS, LIGHT_LIST,
-            PARTICLE_COUNTS, PARTICLE_EMITTERS, PARTICLE_STATE, RADIANCE, RAW_LIGHT, RAW_LIGHT_CB, RAYMISS_DEPTH,
-            RAYMISS_META, RAYMISS_OUT, Role, SECONDARY_F32, SECONDARY_U32, SKY_PROBE, VIEW_LIGHTS, VIEW_RAYMISS,
-            VIEW_RESOLVE, VIEW_SECONDARY, Views,
+            AIR, ALPHA, DEPTH, GBUF_NORMAL, LASER_LIST, LASER_MASK, LASER_OUT, LIGHT, LIGHT_CB, LIGHT_COLORS,
+            LIGHT_LIST, PARTICLE_COUNTS, PARTICLE_EMITTERS, PARTICLE_STATE, PROBE_HEADERS, PROBE_RAY_DIST,
+            PROBE_RAY_RAD, PROBE_RAYDIRS, RADIANCE, RAW_LIGHT, RAW_LIGHT_CB, RAYMISS_DEPTH, RAYMISS_META,
+            RAYMISS_OUT, ROUGH_SPEC, ROUGH_SPEC_CB, Role, SECONDARY_F32, SECONDARY_U32, SKY_PROBE, STENCIL,
+            VIEW_LIGHTS, VIEW_PROBE_RAYMISS, VIEW_RAYMISS, VIEW_RESOLVE, VIEW_SECONDARY, Views,
         };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
@@ -4333,6 +4438,59 @@ impl State {
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
         let handle = |kind: ResourceType, at: (u8, u32)| self.table_handle(t, true, kind, at);
         match role {
+            Role::ProbeRayMiss => {
+                let rad = self.table_buffer(t, true, ResourceType::Uav, PROBE_RAY_RAD).filter(|(b, _)| *b >= 4);
+                let dist = self.table_buffer(t, true, ResourceType::Uav, PROBE_RAY_DIST).filter(|(b, _)| *b >= 2);
+                let hdr = self.table_buffer(t, true, ResourceType::Srv, PROBE_HEADERS).filter(|(b, _)| *b >= 12);
+                let dirs = handle(ResourceType::Srv, PROBE_RAYDIRS);
+                let view = handle(ResourceType::Srv, VIEW_PROBE_RAYMISS);
+                let (
+                    Some((rad_bytes, rad_h)),
+                    Some((dist_bytes, dist_h)),
+                    Some((hdr_bytes, hdr_h)),
+                    Some(dirs_h),
+                    Some(view_h),
+                ) = (rad, dist, hdr, dirs, view)
+                else {
+                    once!(
+                        rad = rad.is_some(),
+                        dist = dist.is_some(),
+                        hdr = hdr.is_some(),
+                        dirs = dirs.is_some(),
+                        view = view.is_some(),
+                        "no probe raymiss buffers after CS_ScreenProbe_RayMiss"
+                    );
+                    return false;
+                };
+                // `probe_rad` is R32_UINT (4 B/ray); `probe_dist` may be R16_FLOAT
+                // (2 B/ray) or R32_FLOAT (4 B/ray), and `clean_probe_raymiss`
+                // clamps further to exact typed `GetDimensions()` on the GPU.
+                let max_by_rad = rad_bytes / 4;
+                let max_by_dist = dist_bytes / 2;
+                let max_by_hdr = (hdr_bytes / 12).saturating_mul(128);
+                let ray_count = max_by_rad.min(max_by_dist).min(max_by_hdr).min(2_097_152) as u32;
+                if ray_count == 0 {
+                    return false;
+                }
+                let camera = crate::live::AMBIENT_CAMERA
+                    .get()
+                    .then(|| self.table_camera(t, VIEW_PROBE_RAYMISS))
+                    .flatten();
+                return crate::ambient::after(list, role, &Views {
+                    image: rad_h,
+                    depth: hdr_h,
+                    aux0: Some(dirs_h),
+                    aux1: Some(view_h),
+                    stencil: None,
+                    normal: None,
+                    aux_uav: Some(dist_h),
+                    format: 0,
+                    size: [ray_count, 1],
+                    slices: 1,
+                    probe: None,
+                    camera,
+                });
+            }
             Role::RayMiss => {
                 let probe = entry(ResourceType::Srv, SKY_PROBE)
                     .filter(|(p, _)| {
@@ -4361,6 +4519,9 @@ impl State {
                         depth: dep_h,
                         aux0: Some(meta_h),
                         aux1: Some(view_h),
+                        stencil: None,
+                        normal: None,
+                        aux_uav: None,
                         format: out_d.Format.0 as u32,
                         size: [out_d.Width as u32, out_d.Height],
                         slices: 1,
@@ -4377,6 +4538,9 @@ impl State {
                     depth: probe,
                     aux0: None,
                     aux1: None,
+                    stencil: None,
+                    normal: None,
+                    aux_uav: None,
                     format: 0,
                     size: [0, 0],
                     slices: 6,
@@ -4415,6 +4579,9 @@ impl State {
                     depth,
                     aux0: None,
                     aux1: None,
+                    stencil: None,
+                    normal: None,
+                    aux_uav: None,
                     format: of.Format.0 as u32,
                     size: [of.Width as u32, of.Height],
                     slices: 1,
@@ -4436,6 +4603,9 @@ impl State {
                     depth: list_h,
                     aux0: Some(colors_h),
                     aux1: Some(view_h),
+                    stencil: None,
+                    normal: None,
+                    aux_uav: None,
                     format: 0,
                     size: [384, 1],
                     slices: 1,
@@ -4457,6 +4627,9 @@ impl State {
                     depth: list_h,
                     aux0: Some(mask_h),
                     aux1: None,
+                    stencil: None,
+                    normal: None,
+                    aux_uav: None,
                     format: 0,
                     size: [384, 1],
                     slices: 1,
@@ -4482,6 +4655,9 @@ impl State {
                     depth: counts_h,
                     aux0: Some(emitters_h),
                     aux1: None,
+                    stencil: None,
+                    normal: None,
+                    aux_uav: None,
                     format: 0,
                     size: [groups[0], emitter_idx],
                     slices: 1,
@@ -4498,13 +4674,23 @@ impl State {
             Role::Air => entry(ResourceType::Uav, AIR),
             Role::Alpha => entry(ResourceType::Uav, ALPHA),
             Role::Reflect(kind) => kind.slots.iter().find_map(|&at| entry(ResourceType::Uav, at)),
-            Role::RayMiss | Role::Secondary | Role::Lights | Role::Laser | Role::Particle => unreachable!(),
+            Role::ProbeRayMiss
+            | Role::RayMiss
+            | Role::Secondary
+            | Role::Lights
+            | Role::Laser
+            | Role::Particle => unreachable!(),
         };
         let depth = match role {
             Role::Resolve { .. } => entry(ResourceType::Srv, DEPTH),
             Role::Reflect(kind) => entry(ResourceType::Srv, kind.depth),
             Role::Radiance | Role::Air | Role::Alpha => image,
-            Role::RayMiss | Role::Secondary | Role::Lights | Role::Laser | Role::Particle => unreachable!(),
+            Role::ProbeRayMiss
+            | Role::RayMiss
+            | Role::Secondary
+            | Role::Lights
+            | Role::Laser
+            | Role::Particle => unreachable!(),
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4540,11 +4726,45 @@ impl State {
         let view_buf = matches!(role, Role::Resolve { .. })
             .then(|| handle(ResourceType::Srv, VIEW_RESOLVE))
             .flatten();
+        let stencil = matches!(role, Role::Resolve { .. })
+            .then(|| {
+                entry(ResourceType::Srv, STENCIL)
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && matches!(d.Format.0, 19 | 20 | 21 | 44 | 45 | 47)
+                            && (d.Width, d.Height) == (of.Width, of.Height)
+                    })
+                    .map(|(_, h)| h)
+            })
+            .flatten();
+        let normal = matches!(role, Role::Resolve { .. })
+            .then(|| {
+                entry(ResourceType::Srv, GBUF_NORMAL)
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && (d.Width, d.Height) == (of.Width, of.Height)
+                    })
+                    .map(|(_, h)| h)
+            })
+            .flatten();
+        let rough_spec = match role {
+            Role::Resolve { cb } => entry(ResourceType::Uav, if cb { ROUGH_SPEC_CB } else { ROUGH_SPEC })
+                .filter(|(d, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Format.0 == 42
+                        && (d.Width, d.Height) == (of.Width, of.Height)
+                })
+                .map(|(_, h)| h),
+            _ => None,
+        };
         crate::ambient::after(list, role, &Views {
             image,
             depth,
             aux0: raw_light,
             aux1: view_buf,
+            stencil,
+            normal,
+            aux_uav: rough_spec,
             format: of.Format.0 as u32,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
@@ -4630,6 +4850,31 @@ impl State {
             None => self.user_value(compute, slot, RootType::Table, 0),
         };
         Some(heap.gpu_handle((start + offset * 4) / 32))
+    }
+
+    /// Byte length and bound view-heap handle of a buffer SRV/UAV at
+    /// `(slot, offset)` in the bound descriptor table.
+    fn table_buffer(
+        &self,
+        t: &crate::pipeline::Translated,
+        compute: bool,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(u64, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
+        t.used.iter().find(|u| {
+            u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let (_, len) = crate::descriptor::host::buffer_range(&view)?;
+        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+            Some(m) => m.1,
+            None => self.user_value(compute, slot, RootType::Table, 0),
+        };
+        Some((len, heap.gpu_handle((start + offset * 4) / 32)))
     }
 
     /// The light probe after a draw or dispatch (`crate::lightprobe`).
@@ -4927,7 +5172,7 @@ impl State {
         let skipped = crate::pipeline::is_skipped(self.pipeline as This);
         #[cfg(not(feature = "diagnostics"))]
         let skipped = false;
-        let pipeline = (!skipped).then(|| crate::pipeline::host_pipeline(self.pipeline as This)).flatten();
+        let pipeline = (!skipped).then(|| self.graphics_pipeline()).flatten();
         // A program that runs each console group as several host groups
         // (`victory_shader::emit::USER_MESH_SPLIT`).
         let x = x.saturating_mul(pipeline.map_or(1, |p| p.mesh_split));
@@ -5722,7 +5967,31 @@ impl State {
         let tables_on = crate::port_cbv::tables_on();
         for group in &plan.groups {
             let slot = group.slot;
-            let in_place = if group.has_cbv && tables_on {
+            // A table with unordered access views, copied now rather than
+            // read from the title's slots when the card runs the list
+            // (`VICTORY_SNAPSHOT_UAV_TABLES`, live; from VIda): lists run
+            // frames after they are recorded, and the title writes its slots
+            // anew for its next frame meanwhile; a culling pass then wrote
+            // its results into the next frame's buffer, or into a null view,
+            // and what it culled for was drawn from an empty list (trees,
+            // terrain pieces and shadows gone for a frame). Not for tables
+            // picked by index (they can be wide).
+            let uav_snapshot = group.has_uav
+                && group.indexed.is_empty()
+                && group.max_dword / 8 < UAV_SNAPSHOT_MOST
+                && crate::live::SNAPSHOT_UAV_TABLES.get();
+            if uav_snapshot {
+                let n = UAV_SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n == 1 << 20 {
+                    tracing::info!(
+                        times = n,
+                        "tables with unordered access views copied when recorded (VICTORY_SNAPSHOT_UAV_TABLES)"
+                    );
+                }
+            }
+            let in_place = if uav_snapshot {
+                None
+            } else if group.has_cbv && tables_on {
                 Some(self.constants_in_place(group, compute))
             } else if group.has_cbv
                 && cbv_direct()
@@ -5742,7 +6011,7 @@ impl State {
                     }),
                     _ => false,
                 };
-            let needs_snapshot = (group.has_cbv && !kept) || past_host;
+            let needs_snapshot = (group.has_cbv && !kept) || past_host || uav_snapshot;
             match in_place {
                 Some(Ok(())) if !past_host => {
                     crate::port_cbv::table_direct();
@@ -6221,7 +6490,7 @@ impl State {
         let skipped = crate::pipeline::is_skipped(self.pipeline as This);
         #[cfg(not(feature = "diagnostics"))]
         let skipped = false;
-        let ran = match (!skipped).then(|| crate::pipeline::host_pipeline(self.pipeline as This)).flatten() {
+        let ran = match (!skipped).then(|| self.graphics_pipeline()).flatten() {
             Some(p) if self.prepare_with(list, p, false, false) => {
                 // A pipeline with the rectangle geometry stage draws the title's
                 // vertices as they are; any other gets its rectangles expanded.
@@ -6354,7 +6623,7 @@ impl State {
         let skipped = crate::pipeline::is_skipped(self.pipeline as This);
         #[cfg(not(feature = "diagnostics"))]
         let skipped = false;
-        let pipeline = (!skipped).then(|| crate::pipeline::host_pipeline(self.pipeline as This)).flatten();
+        let pipeline = (!skipped).then(|| self.graphics_pipeline()).flatten();
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !pipeline.is_some_and(|p| p.rects);
@@ -6510,7 +6779,7 @@ impl State {
         };
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.graphics_pipeline() else {
             #[cfg(feature = "diagnostics")]
             crate::flashrec::left_out(list.list.as_raw() as usize, || format!("indirect {kind}: no host pipeline"));
             #[cfg(feature = "diagnostics")]
@@ -6591,7 +6860,7 @@ impl State {
         // Optional direct indirect execution (`VICTORY_INDIRECT_CLAMP=0` or `auto`
         // after startup): skips clamp compute passes and scratch UAV barriers when
         // `split == 1` and arguments are 4-byte aligned within `args`.
-        let direct = if split == 1 && indirect_clamp_skip() && arguments % 4 == 0 && args.left(arguments) >= len {
+        let direct = if split == 1 && indirect_clamp_skip() && arguments.is_multiple_of(4) && args.left(arguments) >= len {
             args.refresh(list, arguments, len);
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4);
@@ -6960,7 +7229,7 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 
 impl<T: PartialEq, const N: usize> PartialEq for Few<T, N> {
     fn eq(&self, other: &Self) -> bool {
-        &**self == &**other
+        **self == **other
     }
 }
 
@@ -8171,4 +8440,37 @@ mod memo_tests {
 /// `VICTORY_CBV_DIRECT`).
 fn cbv_direct() -> bool {
     crate::toggled!("VICTORY_CBV_DIRECT")
+}
+
+#[cfg(test)]
+mod sample_mask_tests {
+    use super::*;
+
+    /// `OMSetSampleMaskX`: the pixels of each quad the title's mask keeps reach the masked pixel
+    /// shader's dword (`USER_PIXEL_MASK`) by their sample 0 bits; a mask that keeps every pixel's
+    /// sample 0, and a list's reset, keep all four (draws then take the title's pipeline).
+    #[test]
+    fn the_sample_mask_reaches_the_masked_pixel_shader() {
+        let word = |s: &State| s.host_word(false, victory_shader::emit::USER_PIXEL_MASK, 0, 0, None);
+        let mut s = State::default();
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        // The fade's complementary pairs.
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b0110), 0b0110));
+        s.set_sample_mask(0xffff_0000_0000_ffff);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0b1001), 0b1001));
+        s.set_sample_mask(0x0000_0000_0000_ffff);
+        assert_eq!(word(&s), 0b0001);
+        s.set_sample_mask(0);
+        assert_eq!((s.pixel_mask, word(&s)), (Some(0), 0));
+        // Every pixel's sample 0: no mask for the host.
+        s.set_sample_mask(0x0001_0001_0001_0001);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.set_sample_mask(u64::MAX);
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+        s.set_sample_mask(0x0000_ffff_ffff_0000);
+        s.reset(std::ptr::null());
+        assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
+    }
 }

@@ -259,9 +259,7 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
         HIGH_MS
     } else if used_pct >= 88 {
         MODERATE_MS
-    } else if used_pct >= 80 {
-        NORMAL_MS
-    } else if !keep {
+    } else if used_pct >= 80 || !keep {
         NORMAL_MS
     } else if used_pct >= 68 {
         LONG_MS
@@ -430,7 +428,7 @@ static MAPPED_BY: Mutex<std::collections::BTreeMap<(&'static str, u32), (u64, u6
 fn mapped_line() -> String {
     let by = MAPPED_BY.lock().unwrap_or_else(|e| e.into_inner());
     let mut all: Vec<_> = by.iter().collect();
-    all.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    all.sort_by_key(|a| std::cmp::Reverse(a.1.1));
     all.iter()
         .take(8)
         .map(|((file, line), (n, us, most))| {
@@ -3204,19 +3202,15 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled
-/// (`VICTORY_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
-/// relay it stopped the submitting thread twice a frame for 92-103 ms in
-/// all while the card stood idle 64-113 ms a frame, runs 158, 159 and 162;
-/// 32 settled the flights three times a
-/// frame in run 92 and 64 still 1.3-1.7 times in run 99, with 12,919 tables
-/// asked and none refused; watch "tables asked, N refused"): their dynamic
-/// descriptor slots, upload
-/// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before (run 45).
+/// (`VICTORY_LATE_WAIT_LISTS`, 512; `=256` was the value before, which barely
+/// held a single 210–250 list frame and stalled the submitting thread 2–3
+/// times per frame for 8–14.7 ms waiting on `lists in the air`; `=128` stopped
+/// it for 92–103 ms). Dynamic descriptor slots (`1M` on AMD, `393k` on NVIDIA)
+/// comfortably hold two frames in flight.
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512).max(1)
     })
 }
 
@@ -4059,7 +4053,7 @@ fn land() {
     let began = std::time::Instant::now();
     let landed: Vec<_> = {
         let mut line = line();
-        line.landed.drain(..).collect()
+        std::mem::take(&mut line.landed)
     };
     let lists = landed.iter().map(|(lists, _)| lists.len() as u64).sum::<u64>();
     for (lists, order) in landed {
@@ -6625,21 +6619,22 @@ impl Host {
         // (The textures on their way to the card first, for a moment at most.)
         crate::texture::ahead::land();
         let cuts: Vec<usize> = cuts.into_iter().filter(|&c| c > 0 && c < lists.len()).collect();
-        if join && !cuts.is_empty() {
-            if let Some(joints) = joints::take(self, cuts.len(), value) {
-                let mut all = Vec::with_capacity(lists.len() + joints.len());
-                let mut from = 0;
-                for (to, joint) in cuts.iter().zip(joints) {
-                    all.extend_from_slice(&lists[from..*to]);
-                    all.push(Some(joint));
-                    from = *to;
-                }
-                all.extend_from_slice(&lists[from..]);
-                joints::STATS[0].fetch_add(cuts.len() as u64, Ordering::Relaxed);
-                // SAFETY: the caller's; the joints are closed lists of ours.
-                unsafe { self.queue.ExecuteCommandLists(&all) };
-                return;
+        if join
+            && !cuts.is_empty()
+            && let Some(joints) = joints::take(self, cuts.len(), value)
+        {
+            let mut all = Vec::with_capacity(lists.len() + joints.len());
+            let mut from = 0;
+            for (to, joint) in cuts.iter().zip(joints) {
+                all.extend_from_slice(&lists[from..*to]);
+                all.push(Some(joint));
+                from = *to;
             }
+            all.extend_from_slice(&lists[from..]);
+            joints::STATS[0].fetch_add(cuts.len() as u64, Ordering::Relaxed);
+            // SAFETY: the caller's; the joints are closed lists of ours.
+            unsafe { self.queue.ExecuteCommandLists(&all) };
+            return;
         }
         let mut from = 0;
         for to in cuts.into_iter().chain([lists.len()]) {
@@ -6658,6 +6653,13 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[(usize, bool)], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // Any submission carrying a one-shot linear RT capture (e.g. phone photo
+        // or selfie) lands synchronously so CPU encoders reading 2 frames later
+        // never race ahead of GPU completion.
+        let late = late
+            && !runs
+                .iter()
+                .any(|l| l.deferred_read().texture_backs.iter().any(crate::texback::Back::is_packed_linear));
         for list in runs {
             if list.hudless.load(Ordering::Acquire) {
                 crate::framegen::submitted_hudless();
@@ -8207,9 +8209,9 @@ impl HostList {
         }
     }
 
-    /// A draw or dispatch being prepared writes title texture `resource`
-    /// through unordered access: if it is of a kind copied back
-    /// ([`crate::texback`]), the list copies it when it closes.
+    /// A draw, dispatch, copy, resolve, or clear writes title texture
+    /// `resource`: if it is of a kind copied back ([`crate::texback`]), the
+    /// list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
         if !crate::texback::wanted(resource) {
             return;
@@ -8220,6 +8222,34 @@ impl HostList {
         {
             deferred.back_wanted.push(target);
         }
+    }
+
+    /// Records a GPU readback from a live target texture `tex` into title
+    /// memory `[dst, dst + len)` at the current point in the command list
+    /// (for `CopyMemoryToMemoryX` copying a GPU-rendered texture into CPU RAM).
+    pub(crate) fn texture_copy_to_memory(
+        &self,
+        tex: crate::object::This,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        layout: victory_formats::texture::Layout,
+        is_rt: bool,
+        dst: usize,
+        len: usize,
+    ) -> bool {
+        const COPY_SOURCE: u32 = 0x800;
+        self.twin_use(tex, false, false);
+        if crate::texture::title_written(&copy.texture) {
+            crate::texture::upload(self, tex, &copy.texture);
+        }
+        let Some(target) = crate::texback::Target::new_to(copy, layout, is_rt, dst, len) else {
+            return false;
+        };
+        self.settle(&target.copy, COPY_SOURCE);
+        let Some(back) = crate::texback::record(&self.list, target) else {
+            return false;
+        };
+        self.deferred().texture_backs.push(back);
+        true
     }
 
     /// Before the list closes: the textures its shaders wrote that are copied
@@ -9883,9 +9913,7 @@ impl Host {
                     }
                 }
             }
-            let Some((queue, fence, value)) = slot.as_mut() else {
-                return None;
-            };
+            let (queue, fence, value) = slot.as_mut()?;
             // SAFETY: live reserved resource, resident heap, in-bounds tile range.
             unsafe {
                 queue.UpdateTileMappings(

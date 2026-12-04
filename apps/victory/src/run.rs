@@ -39,11 +39,54 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// The largest output size of a Series S run, the console's own (it draws
+/// 1280x720 and upscales to this). The title's Series S memory pools hold
+/// no larger pictures: runs at 3840x2160, 2560x1440 and 2560x1080 died
+/// while starting; 1920x1080, 1664x936, 1600x900 and 1280x720 run.
+#[cfg(any(windows, test))]
+const SERIES_S_OUTPUT: (u32, u32) = (1920, 1080);
+
+/// Why a Series S run cannot have the output size `asked`
+/// (`VICTORY_OUTPUT`); `None` if it can.
+#[cfg(any(windows, test))]
+fn series_s_output_refused(asked: Option<(u32, u32)>) -> Option<String> {
+    let (w, h) = asked?;
+    (w > SERIES_S_OUTPUT.0 || h > SERIES_S_OUTPUT.1).then(|| {
+        format!(
+            "VICTORY_OUTPUT={w}x{h} is too large for Series S mode: the title's Series S memory pools hold pictures of \
+             {}x{} at most, and it dies while starting with more. Leave VICTORY_OUTPUT out ({}x{} is used), \
+             or set a smaller size such as 1280x720; a larger output needs Series X mode.",
+            SERIES_S_OUTPUT.0, SERIES_S_OUTPUT.1, SERIES_S_OUTPUT.0, SERIES_S_OUTPUT.1
+        )
+    })
+}
+
+/// The output size a Series S run asks for in place of `asked`
+/// (`VICTORY_OUTPUT`), if another: [`SERIES_S_OUTPUT`] where none is asked
+/// for with the PC upscaler (`pc_upscaler`), so the settings another console
+/// mode saved (3840x2160 by Series X) do not decide it, and where the
+/// monitor's own size was asked for (`native`) and is larger. `Err`: why
+/// the run cannot start ([`series_s_output_refused`]). However a run is
+/// started (`play.ps1`, the launcher, which names the size itself), it has
+/// the one size from here on: the display mode said to the title and the
+/// size [`victory_loader::resolution::apply_asked`] writes.
+#[cfg(any(windows, test))]
+fn series_s_output(asked: Option<(u32, u32)>, native: bool, pc_upscaler: bool) -> Result<Option<(u32, u32)>, String> {
+    match series_s_output_refused(asked) {
+        Some(_) if native => Ok(Some(SERIES_S_OUTPUT)),
+        Some(why) => Err(why),
+        None => Ok((asked.is_none() && pc_upscaler).then_some(SERIES_S_OUTPUT)),
+    }
+}
+
 /// Patches `prepared` for the PC FSR upscaler at 4K with `preset` and loads
 /// AMD's DLL (and frame generation's, if asked for); the image cache folder
 /// of the patched image. `from_menu`: the profile is the menu's choice, so
-/// Applies the Series X 4K profile to `prepared` and selects either NVIDIA
-/// DLSS (when `VICTORY_DLSS=1`) or the PC FidelityFX FSR upscaler.
+/// Applies the profile to `prepared` and selects either NVIDIA
+/// DLSS (when `VICTORY_DLSS=1`) or the PC FidelityFX FSR upscaler. The
+/// image's changes are the same in both console modes (the renderer and the
+/// profile's scale no longer follow the console); on Series S an output
+/// size is always asked for by then ([`series_s_output`]).
 #[cfg(windows)]
 fn use_fsr(
     prepared: &mut victory_loader::PreparedImage,
@@ -52,17 +95,28 @@ fn use_fsr(
     cfg: &victory_core::Config,
     from_menu: bool,
 ) -> Result<std::path::PathBuf> {
-    anyhow::ensure!(
-        matches!(console, Console::SeriesX),
-        "4K PC upscaling (FSR / DLSS) requires Series X mode"
-    );
     fsr_4k::prepare_fsr_4k(prepared, preset)?;
+    let asked = victory_loader::resolution::asked_output();
+    let display_mode = asked
+        .map(|(w, h)| format!("{w}x{h}"))
+        .unwrap_or_else(|| "3840x2160".to_owned());
+    let output = asked.unwrap_or((3840, 2160));
+    tracing::info!(
+        console = match console {
+            Console::SeriesX => "Series X",
+            Console::SeriesS => "Series S",
+        },
+        preset = preset.name(),
+        expected_render = ?preset.render_size_for([output.0, output.1]),
+        output = ?[output.0, output.1],
+        "PC upscaler: the sizes this profile gives (VICTORY_OUTPUT if set; else the stock 4K frontend on Series X and 1920x1080, written, on Series S)"
+    );
     if victory_hle::modules::fidelityfx::dlss_requested() {
         match victory_hle::modules::fidelityfx::use_dlss(cfg.streamline_dir.as_deref(), preset.mode()) {
             Ok(()) => {
                 // SAFETY: Windows supports setting the environment across threads.
                 // No title code has run or queried DXGI yet.
-                unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+                unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", &display_mode) };
                 return cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()));
             }
             Err(e) => {
@@ -101,7 +155,7 @@ fn use_fsr(
     }
     // SAFETY: Windows supports setting the environment across threads.
     // No title code has run or queried DXGI yet.
-    unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+    unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", &display_mode) };
     cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))
 }
 
@@ -135,6 +189,25 @@ pub fn run(
     if fsr.is_none() && victory_hle::modules::fidelityfx::dlss_requested() {
         fsr = Some(fsr_4k::FsrPreset::Quality);
     }
+    // Series S mode: the output size it runs at, or why it cannot start
+    // (said, not started).
+    if matches!(console, Console::SeriesS) {
+        let native = std::env::var("VICTORY_OUTPUT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "native" | "auto"));
+        match series_s_output(victory_loader::resolution::asked_output(), native, fsr.is_some()) {
+            Ok(Some((w, h))) => {
+                tracing::info!(output = ?(w, h), native, "Series S mode: the output size asked for is the console's own");
+                // SAFETY: no title code has run yet and nothing else reads
+                // the environment at this point of the start.
+                unsafe { std::env::set_var("VICTORY_OUTPUT", format!("{w}x{h}")) };
+            }
+            Ok(None) => {}
+            Err(why) => {
+                tracing::error!("{why}");
+                anyhow::bail!(why);
+            }
+        }
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -145,6 +218,12 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if std::env::var_os("VICTORY_DISPLAY_MODE").is_none()
+        && let Some((w, h)) = victory_loader::resolution::asked_output()
+    {
+        // SAFETY: no title code has run or queried DXGI yet.
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{w}x{h}")) };
+    }
     let mut fsr_cache = None;
     if let Some(preset) = fsr {
         match use_fsr(&mut prepared, preset, console, &cfg, from_menu) {
@@ -193,18 +272,33 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
+    let title_data_dir = cfg.data_subdir(&format!("{:08X}", title.id))?;
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let raw_profile = std::env::var("VICTORY_SAVE_PROFILE").unwrap_or_default();
+    let save_profile = victory_hle::profiles::display_name(&raw_profile);
+    let saves_dir = victory_hle::profiles::saves_dir_for(&title_data_dir, &raw_profile);
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
         storage.display(),
         title.storage_bytes >> 20
     );
+    println!(
+        "save profile   {} ({})",
+        save_profile,
+        saves_dir.display()
+    );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
-    victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
+    victory_hle::runtime::set_title(victory_hle::runtime::Title {
+        storage,
+        saves_dir,
+        save_profile: save_profile.clone(),
+        ..title
+    });
+    victory_hle::modules::xuser::configure_active(&title_data_dir, &save_profile);
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
@@ -233,7 +327,7 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
+        // call into one (e.g. build 1.0.2.1 at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
@@ -448,13 +542,17 @@ pub fn run(
         // hook is a function of ours of that signature that does not unwind.
         unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
     }
-    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // The output size, ultrawide aspect-ratio patch, and (when PC FSR/DLSS is
+    // not already patching the upscaler) render scale / upscaler picker
+    // (VICTORY_OUTPUT, VICTORY_ULTRAWIDE, VICTORY_RENDER_SCALE,
+    // VICTORY_FFX_SCALE, VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // (Series S: the title fits its interface to the output itself.)
+        let own_interface = matches!(console, Console::SeriesS);
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, fsr.is_none(), own_interface) };
     }
     // Experimental glass screen-space reflections (VICTORY_GLASS_SSR=1):
     // widens the reflection pre-pass SSR mask from opaque+water (0x05) to
@@ -609,7 +707,7 @@ fn timers(base: usize, size: usize) {
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
-/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
+/// loop has not ticked for a while (e.g. 30 s watchdog) runs on
 /// through slower frames with its tick flag poked. The address must be
 /// writable title data.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -824,6 +922,37 @@ mod absent_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn series_s_takes_no_output_above_its_own() {
+        assert!(super::series_s_output_refused(None).is_none());
+        for fits in [(1920, 1080), (1664, 936), (1280, 720)] {
+            assert!(super::series_s_output_refused(Some(fits)).is_none());
+        }
+        for larger in [(2560, 1440), (2560, 1080), (3840, 2160)] {
+            let why = super::series_s_output_refused(Some(larger)).unwrap();
+            assert!(why.contains("Series S") && why.contains("1920x1080"), "{why}");
+        }
+    }
+
+    #[test]
+    fn series_s_asks_for_one_output_size_however_it_is_started() {
+        use super::series_s_output;
+        // None asked for: the console's own with the PC upscaler (play.ps1),
+        // as the launcher names it; the title's own choice without.
+        assert_eq!(series_s_output(None, false, true), Ok(Some((1920, 1080))));
+        assert_eq!(series_s_output(None, false, false), Ok(None));
+        // One that fits stays as asked for.
+        for fits in [(1920, 1080), (1664, 936), (1280, 720)] {
+            assert_eq!(series_s_output(Some(fits), false, true), Ok(None));
+            assert_eq!(series_s_output(Some(fits), true, false), Ok(None));
+        }
+        // A larger monitor's own size becomes the console's; a larger size
+        // by name is refused.
+        assert_eq!(series_s_output(Some((3840, 2160)), true, true), Ok(Some((1920, 1080))));
+        assert_eq!(series_s_output(Some((2560, 1440)), true, false), Ok(Some((1920, 1080))));
+        assert!(series_s_output(Some((2560, 1440)), false, true).is_err());
+    }
 
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {

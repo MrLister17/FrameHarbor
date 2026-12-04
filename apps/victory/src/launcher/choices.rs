@@ -282,6 +282,23 @@ impl Default for Choices {
 }
 
 impl Choices {
+    /// Reproducible starting point for a 720p to 1080p performance capture.
+    /// Leave unrelated choices, including Low Memory and launch overrides, alone.
+    pub(super) fn apply_frameharbor_1080p_preview(&mut self) {
+        self.series_s = true;
+        self.output = "1920x1080".into();
+        self.ultrawide = false;
+        self.fsr = PROFILES.iter().position(|(key, _)| *key == "quality").expect("Quality upscaling preset");
+        self.fsr4 = false;
+        self.dlss = false;
+        self.framegen = false;
+        self.cap = "33.333".into();
+        self.ray_tracing = false;
+        self.pc_quality = false;
+        self.soft = true;
+        self.log = true;
+    }
+
     /// Resolved `(width, height)` output resolution for display & render-size estimates.
     /// (Series S mode: the console's own 1920x1080 if none smaller is chosen.)
     pub(super) fn effective_output(&self) -> (u32, u32) {
@@ -614,6 +631,43 @@ pub(super) fn extra(text: &str) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frameharbor_1080p_preview_persists_and_keeps_unrelated_choices() {
+        let mut c = Choices {
+            exe: "example.exe".into(),
+            save_profile: "Example".into(),
+            adapter: "Example GPU".into(),
+            frameharbor_low_memory: true,
+            extra: "VICTORY_DSTORAGE_WORKERS=4".into(),
+            ultrawide: true,
+            fsr4: true,
+            framegen: true,
+            ray_tracing: true,
+            pc_quality: true,
+            soft: false,
+            log: false,
+            ..Choices::default()
+        };
+        c.apply_frameharbor_1080p_preview();
+        c = Choices::read(&c.own(), &c.menu("hud_shown=1\n"));
+        assert!(c.series_s && c.soft && c.log && c.frameharbor_low_memory);
+        assert!(!c.ultrawide && !c.framegen && !c.fsr4 && !c.ray_tracing && !c.pc_quality);
+        assert_eq!(c.effective_output(), (1920, 1080));
+        let settings = c.settings(false);
+        for (key, value) in [
+            ("VICTORY_OUTPUT", "1920x1080"),
+            ("VICTORY_FSR_4K", "quality"),
+            ("VICTORY_FSR_FRAMEGEN", "0"),
+            ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
+            ("VICTORY_DSTORAGE_WORKERS", "4"),
+        ] {
+            assert_eq!(settings.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        assert_eq!(c.exe, "example.exe");
+        assert_eq!(c.save_profile, "Example");
+        assert_eq!(c.adapter, "Example GPU");
+    }
 
     #[test]
     fn frameharbor_scales_workers_without_oversubscribing_small_cpus() {

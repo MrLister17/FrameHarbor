@@ -92,6 +92,29 @@ Explicit overrides win over the preset:
 Remove an override and restart the runner to revert it. The alternate legacy
 streaming path does not use the source/intermediate scratch cache.
 
+## 1080p Performance Preview
+
+In Settings → Display & Output, select **1080p Performance Preview**. It saves
+Series S, 1920×1080 output, AMD FSR 3.1 Quality (1280×720 input), 30 FPS
+frame pacing, ray tracing and PC High off, software page tables and run logs on.
+Frame generation is off for the first measurement. The button does not launch
+the game, touch saves, or change Low Memory. Explicit launch overrides still
+win; use the launch log to verify the actual sizes.
+
+For the first comparison, hold the rendering preset fixed and alternate Low
+Memory **on–off–off–on** after a warm-up pass, restarting the runner between
+captures and retaining caches. Use the same save and five-minute route. Record
+rendered FPS, p95/p99 frame times, hitches over 100 ms and 500 ms, peak RAM/VRAM,
+and whether character and street textures are present at arrival or load late.
+Separately, check the same car from several angles to distinguish the known
+paint issue from late texture loading. Turn frame generation on separately if
+desired and report displayed FPS separately from rendered FPS.
+
+Use a dedicated capture with the optional streaming profiler for repeatable
+hitches; keep it off during scored runs. Attribute the delay before changing
+worker counts or texture upload policy. Do not promote beyond preview until
+the same route is visually complete and close to a steady 30 rendered FPS.
+
 ## Verification and limits
 
 Policy unit tests exercise opt-in behavior, overload boundaries, and scratch

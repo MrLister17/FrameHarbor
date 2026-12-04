@@ -182,6 +182,7 @@ enum What {
     SubGame,
     // Settings -> Display & Output
     Resolution,
+    FrameHarbor1080pPreview,
     Ultrawide,
     Cap,
     Borderless,
@@ -266,7 +267,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 54] = [
+const WIDGETS: [Widget; 55] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -295,6 +296,7 @@ const WIDGETS: [Widget; 54] = [
     disp_row(What::Cap, Kind::Dropdown, "Frame cap", 222, "The game's frame rate limit. Synced live with the in-game F1 overlay."),
     disp_row(What::Borderless, Kind::Switch, "Borderless fullscreen", 280, "Fills the monitor without a window frame."),
     disp_row(What::Console, Kind::Dropdown, "Console target", 338, "The console the game believes it runs on (picks internal resolution and memory profile)."),
+    button(What::FrameHarbor1080pPreview, Scope::Settings(SettingsSub::Display), "1080P PERFORMANCE PREVIEW", [700, 408, 416, 38], "Applies Series S, 720p to 1080p FSR Quality and a 30 FPS cap. Disables frame generation for measurement and saves without launching."),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
     upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 104, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
     upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 158, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
@@ -1859,7 +1861,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             Kind::SubTab => {
                 let selected = sub_of(w.what) == Some(s.settings_sub);
                 let count = match w.what {
-                    What::SubDisplay => "5",
+                    What::SubDisplay => "6",
                     What::SubUpscaling => "6",
                     What::SubEngine => "9",
                     What::SubGame => "6",
@@ -2809,6 +2811,17 @@ fn act(window: HWND, what: What) {
         What::AdvancedToggle => {
             with(|s| s.advanced_engine = !s.advanced_engine);
             again(window);
+            return;
+        }
+        What::FrameHarbor1080pPreview => {
+            let mut c = chosen(window);
+            c.apply_frameharbor_1080p_preview();
+            if let Err(e) = keep(&c) {
+                return say(window, &format!("The preview settings could not be saved: {e:#}"));
+            }
+            show(window, c);
+            status(window, "Saved the 1080p Performance Preview settings.");
+            refresh_cache(window);
             return;
         }
         What::PresetFast => {

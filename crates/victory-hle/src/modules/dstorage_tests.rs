@@ -428,6 +428,7 @@ fn lanes(staging: u64) -> Lanes {
         since: None,
         oldest: false,
         longest: None,
+        profile_running: None,
     }
 }
 
@@ -604,6 +605,40 @@ fn submits_from_many_threads_all_complete() {
             });
         }
     });
+}
+
+#[test]
+fn frameharbor_backlog_tracks_oldest_running_and_queued_requests() {
+    use std::time::{Duration, Instant};
+    let mut l = lanes(100);
+    l.profile_running = Some(BTreeMap::new());
+    l.oldest = true;
+    l.lanes.insert(0, Lane::new(0, 64));
+    l.lanes.insert(1, Lane::new(0, 64));
+    read(&mut l, 0, ZLIB, 50);
+    read(&mut l, 0, ZLIB, 60);
+    read(&mut l, 1, 0, 20);
+    l.submit(0, false);
+    l.submit(1, false);
+    let now = Instant::now();
+    let old = now - Duration::from_millis(300);
+    let late = now - Duration::from_millis(25);
+    for (_, read) in &mut l.lanes.get_mut(&0).unwrap().reads {
+        read.note.submitted = Some(old);
+    }
+    l.lanes.get_mut(&1).unwrap().reads[0].1.note.submitted = Some(late);
+    assert_eq!(l.profile_backlog(now), frameharbor_profile::Backlog { queued: 3, running: 0, oldest_ms: 300 });
+    let job = l.start().unwrap();
+    assert_eq!(job.request.source_size, 60, "costliest first within the oldest batch");
+    assert_eq!(l.profile_backlog(now), frameharbor_profile::Backlog { queued: 2, running: 1, oldest_ms: 300 });
+    assert!(l.start().is_none(), "staging full");
+    l.finish(&job, Err(INVALID_DATA));
+    let job = l.start().unwrap();
+    l.finish(&job, Ok(()));
+    assert_eq!(l.profile_backlog(now), frameharbor_profile::Backlog { queued: 1, running: 0, oldest_ms: 25 });
+    let job = l.start().unwrap();
+    l.finish(&job, Ok(()));
+    assert_eq!(l.profile_backlog(now), frameharbor_profile::Backlog::default());
 }
 
 #[test]

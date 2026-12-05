@@ -1,4 +1,4 @@
-﻿//! Swap-chain presentation, frame pacing meter, and display status.
+//! Swap-chain presentation, frame pacing meter, and display status.
 
 use super::*;
 
@@ -258,10 +258,12 @@ impl Meter {
                 let max_ms = samples[n - 1];
                 let over_25 = samples.iter().filter(|&&v| v > 25.0).count();
                 let over_50 = samples.iter().filter(|&&v| v > 50.0).count();
+                let over_100 = samples.iter().filter(|&&v| v > 100.0).count();
+                let over_500 = samples.iter().filter(|&&v| v > 500.0).count();
                 let low1_fps = if p99 > 0.001 { 1000.0 / p99 } else { 0.0 };
                 tracing::info!(
                     target: victory_core::logging::STATS_TARGET,
-                    "frame pacing: n={n} p50={p50:.1}ms p95={p95:.1}ms p99={p99:.1}ms max={max_ms:.1}ms 1%low={low1_fps:.1}fps >25ms={over_25} >50ms={over_50}"
+                    "frame pacing: n={n} p50={p50:.1}ms p95={p95:.1}ms p99={p99:.1}ms max={max_ms:.1}ms 1%low={low1_fps:.1}fps >25ms={over_25} >50ms={over_50} >100ms={over_100} >500ms={over_500}"
                 );
             }
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);

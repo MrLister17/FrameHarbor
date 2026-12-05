@@ -13,6 +13,7 @@ on:
       - 'rust-toolchain.toml'
       - 'LICENSE'
       - 'scripts/package-frameharbor.ps1'
+      - 'scripts/*frameharbor-route*.ps1'
       - '.github/workflows/frameharbor-preview.yml'
 
 permissions:
@@ -47,6 +48,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "FrameHarbor tests failed" }
           cargo test --locked -p victory-hle statuses_complete_in_order_with_the_first_failure
           if ($LASTEXITCODE -ne 0) { throw "DirectStorage ordering test failed" }
+      - name: Test the warm-route scorecard
+        run: .\scripts\test-frameharbor-route-score.ps1
       - name: Smoke-test and package
         run: |
           $helpText = & .\target\release\victory.exe --help | Out-String

@@ -23,6 +23,8 @@
 
 #[path = "frameharbor_scratch.rs"]
 mod frameharbor_scratch;
+#[path = "frameharbor_profile.rs"]
+mod frameharbor_profile;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -615,6 +617,8 @@ struct Lanes {
     /// Since the last summary: the request that took longest, the part of it
     /// spent reading its file (ns), its options and destination size.
     longest: Option<(std::time::Duration, u64, u64, u32)>,
+    /// Submitted timestamps of active workers, allocated only while profiling.
+    profile_running: Option<BTreeMap<u64, std::time::Instant>>,
 }
 
 /// A queue's requests in the scheduler.
@@ -682,6 +686,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     since: None,
                     oldest: order_oldest(),
                     longest: None,
+                    profile_running: frameharbor_profile().then(BTreeMap::new),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -698,6 +703,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        if started != 0 && frameharbor_profile()
+            && let Err(error) = std::thread::Builder::new()
+                .name("dstorage profile".into())
+                .spawn(|| frameharbor_profile::report(scheduler))
+        {
+            tracing::warn!(target: "frameharbor", %error, "Could not start streaming profiler");
+        }
         tracing::info!(
             workers = started,
             below_normal = workers_below(),
@@ -1145,13 +1157,20 @@ fn work(scheduler: &'static Scheduler) {
             let lock_wait = before_finish.duration_since(before_lock);
             let queue_wait = job.note.submitted.and_then(|t| started.checked_duration_since(t));
             let threshold = std::time::Duration::from_millis(100);
+            drop(lanes);
+            frameharbor_profile::record([
+                queue_wait,
+                Some(std::time::Duration::from_nanos(read_ns)),
+                Some(std::time::Duration::from_nanos(FRAMEHARBOR_DECODE_NS.get())),
+                Some(lock_wait),
+                Some(finish),
+            ]);
             if processing >= threshold || lock_wait >= threshold || finish >= threshold
                 || queue_wait.is_some_and(|wait| wait >= threshold)
             {
-                drop(lanes);
                 frameharbor_slow(&job, started, processing, read_ns, lock_wait, finish);
-                lanes = scheduler.lock();
             }
+            lanes = scheduler.lock();
         }
     }
 }
@@ -1160,6 +1179,25 @@ fn work(scheduler: &'static Scheduler) {
 static IDLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 impl Lanes {
+    fn profile_backlog(&self, now: std::time::Instant) -> frameharbor_profile::Backlog {
+        let Some(running) = &self.profile_running else { return Default::default() };
+        // A submit uses one timestamp for its whole batch. Reordering by cost
+        // inside a batch therefore cannot hide an older submitted timestamp.
+        let mut oldest = running.values().copied().min();
+        let mut queued = 0;
+        for lane in self.lanes.values() {
+            queued += lane.reads.len();
+            if let Some(at) = lane.reads.front().and_then(|(_, read)| read.note.submitted) {
+                oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
+            }
+        }
+        frameharbor_profile::Backlog {
+            queued,
+            running: running.len(),
+            oldest_ms: oldest.map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64),
+        }
+    }
+
     /// At every start, finish and submission: the time since the last one
     /// counts as reads waiting while a worker stood idle if both were so
     /// (`queued_idle_us`, for the 5-second line: reads queued with workers
@@ -1274,6 +1312,9 @@ impl Lanes {
         }
         lane.reads.pop_front();
         lane.running.insert(seq);
+        if let (Some(running), Some(at)) = (&mut self.profile_running, note.submitted) {
+            running.insert(seq, at);
+        }
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
@@ -1292,6 +1333,9 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.tick();
         self.staged -= job.staging;
+        if let Some(running) = &mut self.profile_running {
+            running.remove(&job.seq);
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -1335,6 +1379,7 @@ impl Lanes {
         let before = lane.reads.len();
         // Where the reads of the batch being added start in `reads`.
         let mut batch = before;
+        let profile_stamp = self.profile_running.as_ref().map(|_| std::time::Instant::now());
         let costliest_first = |reads: &mut VecDeque<(u64, Read)>, from: usize| {
             if oldest && reads.len() - from > 1 {
                 reads.make_contiguous();
@@ -1346,7 +1391,7 @@ impl Lanes {
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
-                    read.note.submitted(&read.request, early);
+                    read.note.submitted(&read.request, early, profile_stamp);
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => {
@@ -1562,11 +1607,11 @@ impl Note {
         }
     }
 
-    fn submitted(&mut self, request: &Request, early: bool) {
+    fn submitted(&mut self, request: &Request, early: bool, profile_stamp: Option<std::time::Instant>) {
         self.early = early;
-        if trace() > 0 || stream_log::on() || frameharbor_profile() {
-            self.submitted = Some(std::time::Instant::now());
-        }
+        self.submitted = profile_stamp.or_else(|| {
+            (trace() > 0 || stream_log::on()).then(std::time::Instant::now)
+        });
         if trace() > 0 {
             self.at_submit = list_hash(request);
         }

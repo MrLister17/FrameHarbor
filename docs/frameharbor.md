@@ -84,7 +84,7 @@ Explicit overrides win over the preset:
 
 | Override | Effect |
 | --- | --- |
-| `VICTORY_FRAMEHARBOR_STREAM_PROFILE=1` | Adds slow streaming request timing to the log when logging is enabled. |
+| `VICTORY_FRAMEHARBOR_STREAM_PROFILE=1` | Adds one-second phase histograms, outstanding request age and slow-job details when logging is enabled. |
 | `VICTORY_FRAMEHARBOR_ADAPTIVE=1` | Restricts texture catch-up bursts under load. |
 | `VICTORY_FRAMEHARBOR_PREFETCH_MIB=128` | Limits live speculative staging to 128 MiB and prioritizes unfinished uploads. One oversized texture may run alone to avoid starvation. Set 0 to disable; nonzero values clamp to 16–1024. This is not a cap on total RAM. |
 | `VICTORY_FRAMEHARBOR_SCRATCH_MIB=4` | Retains up to 4 MiB per scratch buffer instead of the default 16 MiB. Accepts 0–16. |
@@ -101,7 +101,7 @@ Frame generation is off for the first measurement. The button does not launch
 the game, touch saves, or change Low Memory. Explicit launch overrides still
 win; use the launch log to verify the actual sizes.
 
-For the first comparison, hold the rendering preset fixed and alternate Low
+Follow the [warm-route benchmark](frameharbor-benchmark.md) for exact capture and scoring steps. For the first comparison, hold the rendering preset fixed and alternate Low
 Memory **on–off–off–on** after a warm-up pass, restarting the runner between
 captures and retaining caches. Use the same save and five-minute route. Record
 rendered FPS, p95/p99 frame times, hitches over 100 ms and 500 ms, peak RAM/VRAM,

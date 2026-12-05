@@ -578,6 +578,41 @@ fn now() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+/// Preserve a short Enter keydown across both the keyboard poll and the
+/// title's next frame. The physical-key path still handles held keys.
+#[cfg(windows)]
+struct ConfirmPulse(AtomicU64);
+
+#[cfg(windows)]
+impl ConfirmPulse {
+    const HOLD_US: u64 = 90_000;
+
+    fn press(&self, at: u64) {
+        self.0.store(at.saturating_add(Self::HOLD_US), Ordering::Relaxed);
+    }
+
+    fn active_at(&self, at: u64) -> bool {
+        at < self.0.load(Ordering::Relaxed)
+    }
+
+    fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+static CONFIRM_PULSE: ConfirmPulse = ConfirmPulse(AtomicU64::new(0));
+
+#[cfg(windows)]
+pub(crate) fn title_confirm_pressed() {
+    CONFIRM_PULSE.press(now());
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_title_confirm() {
+    CONFIRM_PULSE.clear();
+}
+
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
@@ -629,6 +664,10 @@ impl Hub {
     /// cursor go.
     fn poll(&self) {
         let captured = overlay_captured();
+        #[cfg(windows)]
+        if captured {
+            clear_title_confirm();
+        }
         let (mut pads, keys, mut mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] =
@@ -1528,6 +1567,12 @@ mod host {
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
                 down.extend(held);
+                let confirm = fallback_key(PadControl::A);
+                if super::CONFIRM_PULSE.active_at(super::now()) && !down.contains(&confirm) {
+                    down.push(confirm);
+                }
+            } else {
+                super::clear_title_confirm();
             }
             down.into_iter()
                 .map(|vk| KeyState {
@@ -2031,6 +2076,22 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn frameharbor_confirm_pulse_survives_a_short_tap_but_not_focus_loss() {
+        let pulse = ConfirmPulse(AtomicU64::new(0));
+        assert!(!pulse.active_at(0));
+        pulse.press(10_000);
+        assert!(pulse.active_at(43_333)); // next 30 Hz frame
+        assert!(pulse.active_at(99_999));
+        assert!(!pulse.active_at(100_000));
+        pulse.press(120_000);
+        pulse.clear();
+        assert!(!pulse.active_at(120_001));
+        assert_eq!(fallback_for(&[key(0x0D)], false).buttons, A);
+        assert_eq!(fallback_for(&[key(0x0D)], true).buttons, A);
     }
 
     #[test]

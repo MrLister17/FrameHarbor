@@ -126,6 +126,18 @@ bundled upscaler DLLs just to display cache status. Actual warm and play jobs
 still use their existing paths. This affects launcher startup and settings
 refreshes, not in-game rendering or save handling.
 
+## Runtime startup
+
+Previously used full-screen rendering passes can prepare on the existing
+reserved pipeline workers before their first draw. Already-requested work
+still has priority and known slow compiles stay throttled. Set
+VICTORY_SCREEN_EARLY=0 to restore the old queue order for an A/B comparison.
+No frame or screen wait budget, worker count, or graphics preset changes.
+
+A short Enter tap on the foreground game window is held briefly across the
+controller-emulation poll so it can confirm the title prompt. Focus loss
+or overlay capture clears it. Physical controller input is unchanged.
+
 ## Verification and limits
 
 Policy unit tests exercise opt-in behavior, overload boundaries, and scratch

@@ -287,11 +287,22 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_KILLFOCUS || (message == wm::WM_ACTIVATEAPP && wparam == 0) {
+        super::gameinput::clear_title_confirm();
+    }
     // The overlay's keys (F1 menu, F3 HUD) and, while its menu is open, the
     // keyboard and the mouse: the title sees none of them then.
     #[cfg(windows)]
     if let Some(answer) = victory_gpu::overlay::input::message(hwnd as isize, message, wparam, lparam) {
         return answer;
+    }
+    // Only real keydown messages delivered to the foreground title window,
+    // after the overlay has had the chance to consume them. Ignore repeats.
+    if message == wm::WM_KEYDOWN && wparam == 0x0D && lparam & (1 << 30) == 0 {
+        // SAFETY: reads the current foreground window, without modifying it.
+        if unsafe { wm::GetForegroundWindow() } == hwnd {
+            super::gameinput::title_confirm_pressed();
+        }
     }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.

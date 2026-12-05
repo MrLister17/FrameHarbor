@@ -390,6 +390,11 @@ fn screens_first() -> bool {
     !screen_budget().is_zero()
 }
 
+fn early_screens() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_EARLY").is_none_or(|v| v != "0"))
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -590,9 +595,11 @@ fn slow_limit() -> usize {
 }
 
 struct Queue {
-    /// Requested passes over the screen: before all others, and the only ones
-    /// [`SCREEN_WORKERS`] take.
+    /// Requested passes over the screen: before all others.
     screen: VecDeque<Arc<Pending>>,
+    /// Previously used screen passes that the reserved workers can prewarm.
+    /// Known slow compiles stay in the ordinary throttled queue.
+    screen_early: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -605,6 +612,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            screen_early: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -619,6 +627,10 @@ impl Queue {
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
+        self.push_with_screen_policy(p, priority, slow, screens_first() && early_screens())
+    }
+
+    fn push_with_screen_policy(&mut self, p: &Arc<Pending>, priority: u8, slow: bool, screen_early: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -628,6 +640,8 @@ impl Queue {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if p.screen && screen_early && !slow {
+            self.screen_early.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
         } else {
@@ -642,14 +656,20 @@ impl Queue {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
-        if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
-                if let Some(p) = &p {
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
-                }
+        if p.is_none() {
+            p = if screens_only {
+                unclaimed(&mut self.screen_early)
+            } else {
+                self.requested.pop_front()
+                    .or_else(|| unclaimed(&mut self.screen_early))
+                    .or_else(|| unclaimed(&mut self.early))
+            };
+        }
+        if p.is_none() && !screens_only && self.slow_now < slow_limit {
+            p = unclaimed(&mut self.slow);
+            if let Some(p) = &p {
+                p.was_slow.store(true, Ordering::Relaxed);
+                self.slow_now += 1;
             }
         }
         let p = p?;
@@ -923,6 +943,33 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn frameharbor_early_screen_work_uses_reserved_workers_without_double_claiming() {
+        let new = |screen| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = screen;
+            Arc::new(p)
+        };
+        let (warm, promoted, slow, world) = (new(true), new(true), new(true), new(false));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_with_screen_policy(&warm, EARLY, false, true), Some(true));
+        assert_eq!(queue.push_with_screen_policy(&promoted, EARLY, false, true), Some(true));
+        assert_eq!(queue.push_with_screen_policy(&slow, EARLY, true, true), Some(true));
+        assert_eq!(queue.push_with_screen_policy(&world, REQUESTED, false, true), Some(true));
+        assert_eq!(queue.push_with_screen_policy(&promoted, REQUESTED, false, true), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &warm));
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &slow));
+        assert!(queue.pop(false, 1).is_none());
+
+        let legacy = new(true);
+        assert_eq!(queue.push_with_screen_policy(&legacy, EARLY, false, false), Some(true));
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &legacy));
     }
 
     #[test]

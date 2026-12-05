@@ -850,13 +850,16 @@ dependencies = [
  "clap",
  "memchr",
  "tempfile",
+ "thiserror",
  "tracing",
  "victory-core",
+ "victory-formats",
  "victory-game",
  "victory-hle",
  "victory-loader",
  "victory-pe",
  "victory-recomp",
+ "victory-replay",
  "victory-shader",
  "walkdir",
  "windows-sys",
@@ -919,6 +922,7 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-gpu",
  "victory-loader",
@@ -941,6 +945,7 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-pe",
+ "windows",
  "windows-sys",
 ]
 
@@ -970,6 +975,18 @@ dependencies = [
  "tracing",
  "victory-loader",
  "windows-sys",
+]
+
+[[package]]
+name = "victory-replay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tempfile",
+ "tracing",
+ "victory-gpu",
+ "windows",
 ]
 
 [[package]]

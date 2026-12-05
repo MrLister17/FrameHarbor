@@ -9,15 +9,8 @@ pub(super) type Set = &'static [(&'static str, &'static str)];
 
 const BASE: Set = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
-    ("VICTORY_CARD_STEPS", "2"),
-    ("VICTORY_INDIRECT_BATCH", "2"),
-    ("VICTORY_MAP_THREADS", "1"),
-    ("VICTORY_TITLE_PRIORITIES", "0"),
-    ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_AMBIENT", "0.8"),
-    ("VICTORY_TABLE_TEMPLATES", "0"),
     ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
 ];
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
@@ -35,7 +28,7 @@ const FAST: Set = &[
     ("VICTORY_PORT_JOURNAL", "1"),
     ("VICTORY_PORT_DESCRIPTORS", "1"),
     ("VICTORY_PORT_CONSTANTS", "1"),
-    ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "1024"),
     ("VICTORY_UP_QUEUE", "1"),
     ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),
@@ -43,7 +36,7 @@ const FAST: Set = &[
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_GPU_ONLY", "1"),
     ("VICTORY_ASYNC_ALIAS", "1"),
-    ("VICTORY_PIPELINE_WAIT_MS", "50"),
+    ("VICTORY_PIPELINE_WAIT_MS", "5"),
     ("VICTORY_PIPELINE_BOOK", "1"),
     ("VICTORY_DSTORAGE_PRIORITY", "below"),
     ("VICTORY_PICKED_WRITES", "2"),
@@ -73,7 +66,6 @@ const GPU_OPT: Set = &[
     ("VICTORY_JOIN_BORROW", "1"),
     ("VICTORY_POOL_BLOCK_MB", "16"),
     ("VICTORY_RIPE_BLOCKS", "4"),
-    ("VICTORY_CARD_AWAKE", "0"),
     ("VICTORY_RECOMP", "2"),
 ];
 const GPU_OPT_NO_RT: Set = &[("VICTORY_RT_PRESET", "nort")];
@@ -100,7 +92,6 @@ const NVIDIA: Set = &[
     ("VICTORY_TITLE_CBV_ALIGN", "all"),
     ("VICTORY_TITLE_RING_PAGES", "96"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
-    ("VICTORY_CARD_BUFFERS_MB", "1536"),
     ("VICTORY_CARD_WINDOWS_MB", "0"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_SYNC_FINE", "1"),
@@ -174,6 +165,8 @@ pub(super) struct Choices {
     pub skip_intro: bool,
     /// Shaders translated and used pipelines warmed before each start.
     pub prepare: bool,
+    /// Index of [`PROMPT_STYLES`] (`VICTORY_PROMPTS`: Xbox default, PlayStation, or Keyboard).
+    pub prompts: usize,
     /// Active save profile name (`""` = built-in `"Default"` profile backed by
     /// the existing `<data>/<TitleId>/saves` folder).
     pub save_profile: String,
@@ -181,12 +174,13 @@ pub(super) struct Choices {
     pub extra: String,
 }
 
-pub(super) const PROFILES: [(&str, &str); 5] = [
+pub(super) const PROFILES: [(&str, &str); 6] = [
     ("off", "Game's own upscaler"),
     ("quality", "Quality (1440p to 4K)"),
     ("balanced", "Balanced (1270p to 4K)"),
     ("performance", "Performance (1080p to 4K)"),
     ("ultra-performance", "Ultra Performance (720p to 4K)"),
+    ("native", "Native (100% Native AA)"),
 ];
 pub(super) const CAPS: [(&str, &str); 4] =
     [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
@@ -216,6 +210,12 @@ pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
     ("medium", "Medium"),
     ("high", "High"),
     ("max", "Max"),
+];
+/// Saved keys and display labels for the in-game button prompt icons (`VICTORY_PROMPTS`).
+pub(super) const PROMPT_STYLES: [(&str, &str); 3] = [
+    ("", "Xbox (Default)"),
+    ("playstation", "PlayStation"),
+    ("keyboard", "Keyboard"),
 ];
 
 /// Logical CPU count used to auto-scale worker threads.
@@ -275,6 +275,7 @@ impl Default for Choices {
             log: true,
             skip_intro: false,
             prepare: false,
+            prompts: 0,
             save_profile: String::new(),
             extra: String::new(),
         }
@@ -349,6 +350,28 @@ impl Choices {
             c.apply_vendor_defaults(v);
         }
         c
+    }
+
+    /// Applies VRAM-tier defaults for lower-VRAM GPUs (8–12 GB) so first-time
+    /// users do not launch straight into 4K G-buffers that overflow local VRAM.
+    pub(super) fn apply_vram_defaults(&mut self, vram_mb: u64) {
+        if vram_mb == 0 {
+            return;
+        }
+        if vram_mb <= 8704 {
+            self.series_s = true;
+            self.output = "1920x1080".to_owned();
+            if self.fsr == 0 {
+                self.fsr = 1;
+            }
+            self.ray_tracing = false;
+        } else if vram_mb <= 12800 {
+            self.output = "2560x1440".to_owned();
+            if self.fsr == 0 {
+                self.fsr = 1;
+            }
+            self.ray_tracing = false;
+        }
     }
 
     /// Applies vendor-recommended settings (used both on initial auto-detect
@@ -445,6 +468,11 @@ impl Choices {
         c.log = on("log", c.log);
         c.skip_intro = on("skip_intro", c.skip_intro);
         c.prepare = on("prepare", c.prepare);
+        if let Some(key) = own.get("prompts")
+            && let Some(pos) = PROMPT_STYLES.iter().position(|(k, _)| k.eq_ignore_ascii_case(key))
+        {
+            c.prompts = pos;
+        }
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
@@ -466,6 +494,7 @@ impl Choices {
             _ => "0".to_owned(),
         };
         let threads = THREAD_PROFILES.get(self.threads).map_or("auto", |(k, _)| *k);
+        let prompts = PROMPT_STYLES.get(self.prompts).map_or("", |(k, _)| *k);
         let all = [
             ("exe", self.exe.as_str()),
             ("dlss", bit(self.dlss)),
@@ -489,6 +518,7 @@ impl Choices {
             ("log", bit(self.log)),
             ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
+            ("prompts", prompts),
             ("save_profile", self.save_profile.as_str()),
             ("extra", self.extra.as_str()),
         ];
@@ -554,9 +584,6 @@ impl Choices {
         if fsr_fg_on {
             put(FRAMEGEN);
         }
-        if self.gpu_opt {
-            out.remove("VICTORY_CARD_BUFFERS_MIN_MB");
-        }
         let mut set = |k: &str, v: &str| out.insert(k.to_owned(), v.to_owned());
         if self.fast {
             let (thin, wide) = thread_counts(self.threads);
@@ -587,6 +614,11 @@ impl Choices {
         }
         if !victory_hle::profiles::is_default_name(&self.save_profile) {
             set("VICTORY_SAVE_PROFILE", self.save_profile.trim());
+        }
+        if let Some(&(key, _)) = PROMPT_STYLES.get(self.prompts)
+            && !key.is_empty()
+        {
+            set("VICTORY_PROMPTS", key);
         }
         let out_res = self.output.trim();
         if !out_res.is_empty() && !out_res.eq_ignore_ascii_case("3840x2160") {
@@ -720,6 +752,8 @@ mod tests {
         .collect();
         ours.insert((DRED.into(), "light".into()));
         ours.insert((DRED.into(), "faults".into()));
+        ours.insert(("VICTORY_DUALSENSE".into(), "1".into()));
+        ours.insert(("VICTORY_DUALSHOCK".into(), "1".into()));
         assert_eq!(ours, script());
     }
 
@@ -752,6 +786,7 @@ mod tests {
             log: false,
             skip_intro: true,
             prepare: true,
+            prompts: 1,
             save_profile: "Testing".into(),
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
@@ -773,7 +808,7 @@ mod tests {
         assert_eq!(nv_env["VICTORY_TITLE_RING_PAGES"], "96");
         assert!(!nv_env.contains_key("VICTORY_CARD_ALL"));
         assert_eq!(nv_env["VICTORY_CARD_BUFFERS_MIN_KB"], "64");
-        assert_eq!(nv_env["VICTORY_CARD_BUFFERS_MB"], "1536");
+        assert!(!nv_env.contains_key("VICTORY_CARD_BUFFERS_MB"));
         assert_eq!(nv_env["VICTORY_CARD_WINDOWS_MB"], "0");
         assert_eq!(nv_env["VICTORY_RIPE_BLOCKS"], "0");
         assert_eq!(nv_env["VICTORY_SYNC_FINE"], "1");
@@ -820,8 +855,8 @@ mod tests {
         assert_eq!(s["VICTORY_FSR_VERSION"], "4");
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
         assert_eq!(s["VICTORY_JOIN_SEND"], "1");
-        assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_MB"], "1");
-        assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_KB"));
+        assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_KB"], "1024");
+        assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
         assert!(!s.contains_key("VICTORY_LEGACY_MUL"));
         assert!(!s.contains_key("VICTORY_TARGET_BARRIERS"));
         assert!(!s.contains_key("VICTORY_JOIN_BARRIERS_MORE"));
@@ -841,7 +876,7 @@ mod tests {
         assert_eq!(opt["VICTORY_NATIVE_FP16"], "1");
         assert_eq!(opt["VICTORY_MESH_SPLIT"], "0");
         assert!(!opt.contains_key("VICTORY_INDIRECT_CLAMP"));
-        assert_eq!(opt["VICTORY_CARD_AWAKE"], "0");
+        assert!(!opt.contains_key("VICTORY_CARD_AWAKE"));
         assert_eq!(opt["VICTORY_RECOMP"], "2");
         assert_eq!(opt["VICTORY_RT_PRESET"], "nort");
         assert_eq!(opt["VICTORY_INPLACE"], "1");
@@ -875,6 +910,12 @@ mod tests {
         assert!(!s.contains_key("VICTORY_SKIP_BINK"));
         let skipped = Choices { skip_intro: true, ..Choices::default() }.settings(false);
         assert_eq!(skipped["VICTORY_SKIP_BINK"], "intro");
+        // Button prompts set VICTORY_PROMPTS=playstation|keyboard (unset for Xbox default).
+        assert!(!s.contains_key("VICTORY_PROMPTS"));
+        let ps = Choices { prompts: 1, ..Choices::default() }.settings(false);
+        assert_eq!(ps["VICTORY_PROMPTS"], "playstation");
+        let kb = Choices { prompts: 2, ..Choices::default() }.settings(false);
+        assert_eq!(kb["VICTORY_PROMPTS"], "keyboard");
         // Series S mode keeps the PC upscaler and frame generation, at the console's own output size.
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
         assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("quality", "1"));

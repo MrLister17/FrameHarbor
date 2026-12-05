@@ -44,7 +44,7 @@ fn holds(kind: i32) -> Option<Holds> {
 }
 
 /// What the parts need from the recorder.
-pub(super) trait Keep {
+pub trait Keep {
     fn root(&mut self, root: *mut c_void) -> u32;
     fn code(&mut self, code: &[u8]) -> u32;
     /// Something in a description that is not kept.
@@ -54,10 +54,11 @@ pub(super) trait Keep {
 /// # Safety
 /// `at` points at a value of `size` bytes.
 unsafe fn plain(kind: i32, at: *const c_void, size: usize) -> Part {
-    // SAFETY: the caller's.
+    // SAFETY: caller guarantees `at` points to `size` readable initialized bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) };
     Part::Plain {
         kind,
-        data: Blob(unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) }.to_vec()),
+        data: Blob(bytes.to_vec()),
     }
 }
 
@@ -101,7 +102,7 @@ unsafe fn layout(l: &D3D12_INPUT_LAYOUT_DESC) -> Option<Part> {
 
 /// # Safety
 /// A valid description.
-pub(super) unsafe fn compute(
+pub unsafe fn compute(
     d: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
     keep: &mut dyn Keep,
 ) -> Vec<Part> {
@@ -124,7 +125,7 @@ pub(super) unsafe fn compute(
 
 /// # Safety
 /// A valid description.
-pub(super) unsafe fn graphics(
+pub unsafe fn graphics(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     keep: &mut dyn Keep,
 ) -> Vec<Part> {
@@ -182,7 +183,7 @@ pub(super) unsafe fn graphics(
 
 /// # Safety
 /// A valid description.
-pub(super) unsafe fn stream(
+pub unsafe fn stream(
     d: &D3D12_PIPELINE_STATE_STREAM_DESC,
     keep: &mut dyn Keep,
 ) -> Vec<Part> {
@@ -231,7 +232,7 @@ pub(super) unsafe fn stream(
 }
 
 /// A pipeline made again.
-pub(super) fn make(
+pub fn make(
     device: &ID3D12Device2,
     parts: &[Part],
     root: impl Fn(u32) -> Option<ID3D12RootSignature>,
@@ -300,8 +301,10 @@ pub(super) fn make(
     bytes.resize(bytes.len().next_multiple_of(8), 0);
     // Aligned for the pointers in it.
     let mut words: Vec<u64> = bytes
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap_or_default()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| u64::from_le_bytes(c))
         .collect();
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: words.len() * 8,

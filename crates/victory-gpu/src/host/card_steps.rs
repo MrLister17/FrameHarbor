@@ -75,12 +75,7 @@ use crate::shadow::Shadow;
 /// The landing tells the guards (`crate::watch::landing`), so a texture
 /// made from older bytes is made again. This is why stage 2 is its own.
 pub(super) fn stage() -> u32 {
-    static STAGE: OnceLock<u32> = OnceLock::new();
-    *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
-        Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
-    })
+    if relay() { 2 } else { 0 }
 }
 
 /// Whether a copy at its place in a list ([`place`]) is only in the way of
@@ -230,8 +225,6 @@ enum Does {
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
     Placed { dst: usize, src: usize, len: usize },
-    /// Anything, anywhere.
-    Run,
 }
 
 fn meet(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -277,7 +270,6 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
         match *d {
-            Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
@@ -572,7 +564,6 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 },
                 Blocker::HostRead { from, to } => Does::Read { from, to, asked: false },
                 Blocker::Host => continue,
-                Blocker::Run => Does::Run,
                 Blocker::Placed { dst, src, len, .. } => Does::Placed { dst, src, len },
             });
             steps.push((list_ptr, i));
@@ -1302,7 +1293,6 @@ mod tests {
     #[test]
     fn steps_in_the_way_are_refused() {
         let taken = copy(1000, 5000, 100, true);
-        assert!(plan(&[taken, Does::Run], 2, true, &mut None).is_err());
         // A texture that itself waits for flights; a fill that cannot be
         // taken but waits.
         assert!(plan(&[taken, Does::Read { from: 1, to: 2, asked: true }], 2, true, &mut None).is_err());

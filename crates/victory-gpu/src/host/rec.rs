@@ -56,7 +56,7 @@ pub(crate) fn on() -> bool {
 /// `ResourceBarrier` on the list directly (uploads' and clamps' barriers):
 /// holding those would need each such pass checked for work it records
 /// through another interface of the list (`cast`) after the call.
-pub(crate) fn more() -> bool {
+pub fn more() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_BARRIERS_MORE") {
         return on && self::on();
@@ -241,10 +241,10 @@ impl Rec {
                 }
                 held.0.clear();
             }
-            // SAFETY: a plain copy of the descriptions; nothing is released
-            // through them (their pointers are borrowed, `ManuallyDrop`).
             for b in rest {
                 if !uav_covered(&held.0, b) {
+                    // SAFETY: a plain copy of the barrier description; nothing is released
+                    // through it because its resource pointers are borrowed via `ManuallyDrop`.
                     held.0.push(unsafe { std::ptr::read(b) });
                 }
             }

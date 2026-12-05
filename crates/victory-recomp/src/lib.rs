@@ -47,6 +47,8 @@ pub mod mem;
 pub mod render;
 pub mod ring;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod spatial;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sync;
 pub mod tables;
 
@@ -86,6 +88,8 @@ pub struct Config {
     pub alloc: bool,
     /// Replace LOD scale & multiplier lookup functions (`lod` module).
     pub lod: bool,
+    /// Replace SIMD spatial culling kernels (`spatial` module).
+    pub spatial: bool,
     /// Inside recompiled table fillers, skip 32-byte stores and dirty marks
     /// when a previously-seen slot already holds identical bytes (default off:
     /// live telemetry measured ~0.5% elision on advancing ring tables).
@@ -103,6 +107,7 @@ impl Config {
             || self.lookup
             || self.alloc
             || self.lod
+            || self.spatial
     }
 
     /// Parse configuration from environment-style values.
@@ -117,6 +122,7 @@ impl Config {
         lookup_env: Option<&str>,
         alloc_env: Option<&str>,
         lod_env: Option<&str>,
+        spatial_env: Option<&str>,
         skip_same_env: Option<&str>,
     ) -> Self {
         let mut cfg = Self::default();
@@ -132,6 +138,7 @@ impl Config {
                         cfg.lookup = true;
                         cfg.alloc = true;
                         cfg.lod = true;
+                        cfg.spatial = true;
                     }
                     "2" => {
                         cfg.tables = true;
@@ -142,6 +149,7 @@ impl Config {
                         cfg.lookup = true;
                         cfg.alloc = true;
                         cfg.lod = true;
+                        cfg.spatial = true;
                     }
                     "0" | "off" | "false" | "none" => {
                         cfg.tables = false;
@@ -152,6 +160,7 @@ impl Config {
                         cfg.lookup = false;
                         cfg.alloc = false;
                         cfg.lod = false;
+                        cfg.spatial = false;
                     }
                     "tables" | "descriptors" => cfg.tables = true,
                     "ring" | "constants" => cfg.ring = true,
@@ -161,6 +170,7 @@ impl Config {
                     "lookup" | "hash" => cfg.lookup = true,
                     "alloc" | "lcm" => cfg.alloc = true,
                     "lod" => cfg.lod = true,
+                    "spatial" | "cull" => cfg.spatial = true,
                     _ => {}
                 }
             }
@@ -189,6 +199,9 @@ impl Config {
         if let Some(v) = lod_env.and_then(parse_bool) {
             cfg.lod = v;
         }
+        if let Some(v) = spatial_env.and_then(parse_bool) {
+            cfg.spatial = v;
+        }
         if let Some(v) = skip_same_env.and_then(parse_bool) {
             cfg.skip_same = v;
         }
@@ -208,6 +221,7 @@ impl Config {
             get("VICTORY_RECOMP_LOOKUP").as_deref(),
             get("VICTORY_RECOMP_ALLOC").as_deref(),
             get("VICTORY_RECOMP_LOD").as_deref(),
+            get("VICTORY_RECOMP_SPATIAL").as_deref(),
             get("VICTORY_RECOMP_SKIP_SAME").as_deref(),
         )
     }
@@ -258,6 +272,8 @@ pub struct Applied {
     pub alloc_replaced: usize,
     /// LOD scale & multiplier functions replaced (out of 2).
     pub lod_replaced: usize,
+    /// Spatial culling kernels replaced (out of 1).
+    pub spatial_replaced: usize,
 }
 
 /// A target function in the title image to replace with a compiled Rust
@@ -314,7 +330,8 @@ impl DetourPool {
 }
 
 /// Verifies `target.prologue` at `base + target.offset` without modifying
-/// memory.
+/// memory, accepting TLS-redirected `mov r64, gs:[0x58]` loads via
+/// [`victory_loader::tls::same_code`].
 ///
 /// # Safety
 /// The image of `size` bytes at `base` must be mapped and readable.
@@ -323,11 +340,15 @@ pub(crate) unsafe fn verify_target(base: usize, size: usize, target: &FunctionTa
     if target.prologue.len() < 5 {
         return RecompStatus::Failed("prologue signature shorter than 5-byte jump");
     }
-    // SAFETY: delegated to caller.
-    match unsafe { victory_loader::constant_ring::matches(base, size, target.offset, target.prologue) } {
-        Err(why) => RecompStatus::Failed(why),
-        Ok(false) => RecompStatus::Differs,
-        Ok(true) => RecompStatus::Done,
+    if target.offset.checked_add(target.prologue.len()).is_none_or(|end| end > size) {
+        return RecompStatus::Failed("target prologue extends past mapped image");
+    }
+    // SAFETY: delegated to caller; range checked within `[base, base + size)`.
+    let live = unsafe { std::slice::from_raw_parts((base + target.offset) as *const u8, target.prologue.len()) };
+    if victory_loader::tls::same_code(live, target.prologue) {
+        RecompStatus::Done
+    } else {
+        RecompStatus::Differs
     }
 }
 
@@ -554,15 +575,11 @@ pub unsafe fn apply_with_config(
         applied.tables_active = primary_ok;
         applied.persistent_replaced = persistent;
         if primary_ok {
-            println!(
-                "surgical recomp [tables]: graphics + compute table fillers replaced in Rust ({persistent} of 3 persistent copiers, skip_same={})",
-                cfg.skip_same
-            );
             tracing::info!(
                 persistent,
                 skip_same = cfg.skip_same,
                 marks = marks_addr != 0,
-                "surgical recomp [tables]: active"
+                "surgical recomp [tables]: graphics + compute table fillers replaced in Rust ({persistent} of 3 persistent copiers)"
             );
         } else {
             tracing::warn!("surgical recomp [tables]: prologue verification failed; falling back to descriptor_sites");
@@ -574,10 +591,12 @@ pub unsafe fn apply_with_config(
         applied.ring_replaced = replaced;
         applied.ring_entries_owned = entries_owned;
         if replaced > 0 {
-            println!(
-                "surgical recomp [ring]: {replaced} of 4 constant-ring functions replaced in Rust (min_align={cbv_min_align})"
+            tracing::info!(
+                replaced,
+                entries_owned,
+                cbv_min_align,
+                "surgical recomp [ring]: {replaced} of 4 constant-ring functions replaced in Rust"
             );
-            tracing::info!(replaced, entries_owned, cbv_min_align, "surgical recomp [ring]: active");
         } else {
             tracing::warn!("surgical recomp [ring]: prologue verification failed; leaving title ring untouched");
         }
@@ -588,11 +607,10 @@ pub unsafe fn apply_with_config(
         applied.mem_active = mem_ok;
         applied.readback_mode = if mem_ok { cfg.readback } else { 0 };
         if mem_ok {
-            println!(
-                "surgical recomp [mem]: Heap 0/2 resource alloc + free replaced in Rust (readback mode={})",
-                cfg.readback
+            tracing::info!(
+                mode = cfg.readback,
+                "surgical recomp [mem]: Heap 0/2 resource alloc + free replaced in Rust"
             );
-            tracing::info!(mode = cfg.readback, "surgical recomp [mem]: active");
         } else {
             tracing::warn!("surgical recomp [mem]: prologue verification failed; readback classification off");
         }
@@ -602,8 +620,10 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { sync::apply(base, size, &mut pool) };
         applied.sync_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [sync]: {replaced} of 5 lock/MPMC/streaming-bit functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [sync]: active");
+            tracing::info!(
+                replaced,
+                "surgical recomp [sync]: {replaced} of 5 lock/MPMC/streaming-bit functions replaced in Rust"
+            );
         }
     }
     if cfg.render {
@@ -611,8 +631,10 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { render::apply(base, size, &mut pool) };
         applied.render_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [render]: {replaced} of 6 render-thread binding/clear/indirect functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [render]: active");
+            tracing::info!(
+                replaced,
+                "surgical recomp [render]: {replaced} of 8 render-thread binding/clear/indirect functions replaced in Rust"
+            );
         }
     }
     if cfg.lookup {
@@ -620,8 +642,10 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { lookup::apply(base, size, &mut pool) };
         applied.lookup_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [lookup]: {replaced} of 2 hot lookup functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [lookup]: active");
+            tracing::info!(
+                replaced,
+                "surgical recomp [lookup]: {replaced} of 2 hot lookup functions replaced in Rust"
+            );
         }
     }
     if cfg.alloc {
@@ -629,8 +653,10 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { alloc::apply(base, size, &mut pool) };
         applied.alloc_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [alloc]: {replaced} of 3 LCM-bump & relative-align functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [alloc]: active");
+            tracing::info!(
+                replaced,
+                "surgical recomp [alloc]: {replaced} of 3 LCM-bump & relative-align functions replaced in Rust"
+            );
         }
     }
     if cfg.lod {
@@ -638,8 +664,21 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { lod::apply(base, size, &mut pool) };
         applied.lod_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [lod]: {replaced} of 2 LOD scale & multiplier functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [lod]: active");
+            tracing::info!(
+                replaced,
+                "surgical recomp [lod]: {replaced} of 2 LOD scale & multiplier functions replaced in Rust"
+            );
+        }
+    }
+    if cfg.spatial {
+        // SAFETY: delegated to caller.
+        let replaced = unsafe { spatial::apply(base, size, &mut pool) };
+        applied.spatial_replaced = replaced;
+        if replaced > 0 {
+            tracing::info!(
+                replaced,
+                "surgical recomp [spatial]: {replaced} of 1 SIMD spatial culling kernel replaced in Rust"
+            );
         }
     }
     applied
@@ -652,7 +691,7 @@ mod tests {
     #[test]
     fn config_parsing() {
         assert_eq!(
-            Config::parse(None, None, None, None, None, None, None, None, None, None),
+            Config::parse(None, None, None, None, None, None, None, None, None, None, None),
             Config {
                 tables: false,
                 ring: false,
@@ -662,11 +701,12 @@ mod tests {
                 lookup: false,
                 alloc: false,
                 lod: false,
+                spatial: false,
                 skip_same: false,
             }
         );
         assert_eq!(
-            Config::parse(Some("1"), None, None, None, None, None, None, None, None, None),
+            Config::parse(Some("1"), None, None, None, None, None, None, None, None, None, None),
             Config {
                 tables: true,
                 ring: true,
@@ -676,11 +716,12 @@ mod tests {
                 lookup: true,
                 alloc: true,
                 lod: true,
+                spatial: true,
                 skip_same: false,
             }
         );
         assert_eq!(
-            Config::parse(Some("2"), None, None, None, None, None, None, None, None, None),
+            Config::parse(Some("2"), None, None, None, None, None, None, None, None, None, None),
             Config {
                 tables: true,
                 ring: true,
@@ -690,11 +731,12 @@ mod tests {
                 lookup: true,
                 alloc: true,
                 lod: true,
+                spatial: true,
                 skip_same: false,
             }
         );
         assert_eq!(
-            Config::parse(Some("tables,sync,alloc"), None, None, None, None, None, None, None, None, Some("1")),
+            Config::parse(Some("tables,sync,alloc,spatial"), None, None, None, None, None, None, None, None, None, Some("1")),
             Config {
                 tables: true,
                 ring: false,
@@ -704,11 +746,12 @@ mod tests {
                 lookup: false,
                 alloc: true,
                 lod: false,
+                spatial: true,
                 skip_same: true,
             }
         );
         assert_eq!(
-            Config::parse(Some("1"), Some("0"), None, Some("2"), None, Some("0"), None, None, Some("0"), None),
+            Config::parse(Some("1"), Some("0"), None, Some("2"), None, Some("0"), None, None, Some("0"), Some("0"), None),
             Config {
                 tables: false,
                 ring: true,
@@ -718,11 +761,12 @@ mod tests {
                 lookup: true,
                 alloc: true,
                 lod: false,
+                spatial: false,
                 skip_same: false,
             }
         );
         assert_eq!(
-            Config::parse(Some("0"), None, None, Some("1"), None, None, Some("1"), None, Some("1"), None),
+            Config::parse(Some("0"), None, None, Some("1"), None, None, Some("1"), None, Some("1"), Some("1"), None),
             Config {
                 tables: false,
                 ring: false,
@@ -732,6 +776,7 @@ mod tests {
                 lookup: true,
                 alloc: false,
                 lod: true,
+                spatial: true,
                 skip_same: false,
             }
         );
@@ -755,6 +800,8 @@ mod tests {
         }
 
         const ORIG: [u8; 16] = [0x48, 0x83, 0xec, 0x28, 0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc];
+        // SAFETY: allocates an RWX test region with `VirtualAlloc`, installs a detour onto `ORIG` within bounds,
+        // invokes it via the matching `extern "win64"` signature, and releases the region before returning.
         unsafe {
             let mem = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
             assert!(!mem.is_null());
@@ -833,6 +880,8 @@ mod tests {
             ("vic_ClearBoundDescriptorSlots", render::CLEAR_BOUND_SLOTS_RVA, render::CLEAR_BOUND_SLOTS_PROLOGUE),
             ("vic_BindGraphicsDescriptorTables", render::BIND_GFX_TABLES_RVA, render::BIND_GFX_TABLES_PROLOGUE),
             ("vic_BindComputeDescriptorTables", render::BIND_CMP_TABLES_RVA, render::BIND_CMP_TABLES_PROLOGUE),
+            ("vic_BindGraphicsDescriptorTablesAlt", render::BIND_GFX_TABLES_ALT_RVA, render::BIND_GFX_TABLES_ALT_PROLOGUE),
+            ("vic_BindDrawVertexStreams", render::BIND_DRAW_VERTEX_STREAMS_RVA, render::BIND_DRAW_VERTEX_STREAMS_PROLOGUE),
             ("vic_IndirectDrawDispatch", render::INDIRECT_DRAW_DISPATCH_RVA, render::INDIRECT_DRAW_DISPATCH_PROLOGUE),
             ("vic_IndirectDrawOffset", render::INDIRECT_DRAW_OFFSET_RVA, render::INDIRECT_DRAW_OFFSET_PROLOGUE),
             ("vic_LookupShaderParamSet", lookup::LOOKUP_SHADER_PARAM_RVA, lookup::LOOKUP_SHADER_PARAM_PROLOGUE),
@@ -842,6 +891,7 @@ mod tests {
             ("vic_AlignUpRel", alloc::ALIGN_UP_REL_RVA, alloc::ALIGN_UP_REL_PROLOGUE),
             ("vic_ComputeLodScale", lod::COMPUTE_LOD_SCALE_RVA, lod::COMPUTE_LOD_SCALE_PROLOGUE),
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
+            ("vic_SpatialRadiusCullAvx2", spatial::SPATIAL_RADIUS_CULL_RVA, spatial::SPATIAL_RADIUS_CULL_PROLOGUE),
         ] {
             let slice = rva_bytes(rva, expected.len());
             assert_eq!(slice, expected, "{name} prologue mismatch at {rva:#x}");

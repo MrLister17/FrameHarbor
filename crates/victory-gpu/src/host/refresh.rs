@@ -403,7 +403,7 @@ pub(super) enum Touch {
     /// The copy is given to shaders.
     Write(usize),
     /// Title memory is written.
-    #[allow(dead_code)]
+    #[cfg(test)]
     Title,
     Nothing,
     /// Another part of the submission begins.
@@ -429,6 +429,7 @@ pub(super) fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, u
                     span.2 = true;
                 }
             }
+            #[cfg(test)]
             Touch::Title => break,
             Touch::Nothing | Touch::Part => {}
         }
@@ -600,15 +601,6 @@ impl Batch {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
-    /// Before a step that writes title memory at an unknown range (`Step::Run`):
-    /// pending refreshes are done first, and textures are checked again after it.
-    pub(super) fn title_written(&mut self) {
-        self.flush();
-        self.ahead.clear();
-        self.textures.clear();
-        self.title_wrote_since_turn = true;
-    }
-
     /// Before a step that writes title memory in `[dst, dst + len)` (`Step::Copy`,
     /// `Step::Placed`): flushes only pending refreshes overlapping `[dst, dst + len)`
     /// (or any physical alias of those 64 KiB pages) and invalidates only
@@ -714,6 +706,7 @@ impl Batch {
             struct Lists(*const *const HostList, usize);
             // SAFETY: the lists outlive the call, which waits for every job.
             unsafe impl Send for Lists {}
+            // SAFETY: the lists outlive the call, which waits for every job.
             unsafe impl Sync for Lists {}
             let lists: Vec<*const HostList> = runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
             let at = Lists(lists.as_ptr(), lists.len());
@@ -764,10 +757,8 @@ impl Batch {
                         touches.push(Touch::Refresh(key, *at, *at + *len));
                     }
                     Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(upload) if wide_textures() => {
-                        if self.texture_due(&upload.staging) {
-                            due.push(upload.staging.clone());
-                        }
+                    Step::Texture(upload) if wide_textures() && self.texture_due(&upload.staging) => {
+                        due.push(upload.staging.clone());
                     }
                     _ => {}
                 }
@@ -884,7 +875,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Copy(..) if taken(list, i) => Touch::Nothing,
-                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
+                    Step::Copy(..) | Step::Placed(_) => break 'steps,
                     _ => Touch::Nothing,
                 });
             }
@@ -1048,15 +1039,38 @@ impl Batch {
                         crate::soft::guard_views_ranges(&sr);
                     }
                 }
-                refresh_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                // Leading multi-megabyte refreshes (the big heaps, sorted
+                // longest_first) would otherwise run on a single thread inside
+                // `refresh_each` (`IN_WIDE=true` blocks `Shadow::take_all`
+                // fan-out), straggling for 3-4 ms while the other threads sit
+                // idle. Run up to 2 huge ones first with `IN_WIDE=false` so
+                // `take_all` spreads their 128 KiB runs across all threads.
+                const BIG_FANOUT: usize = 4 << 20;
+                let total = refreshes.len();
+                let big = refreshes
+                    .iter()
+                    .take(2)
+                    .take_while(|(_, from, to)| to.saturating_sub(*from) >= BIG_FANOUT)
+                    .count();
+                for (shadow, from, to) in refreshes.drain(..big) {
+                    if (total > FEW || beside) && shadow.nothing_new(from, to - from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                        continue;
                     }
-                    Self::update(shadow, *from, *to);
-                });
+                    Self::update(&shadow, from, to);
+                }
+                if !refreshes.is_empty() {
+                    refresh_each(refreshes.len(), move |i| {
+                        let (shadow, from, to) = &refreshes[i];
+                        if (total > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                            #[cfg(feature = "diagnostics")]
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Self::update(shadow, *from, *to);
+                    });
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
@@ -1164,8 +1178,9 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
         let remaining = len - offset;
-        // SAFETY: the query inspects an address and fills a local structure.
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct where all-zero bits are valid.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `VirtualQuery` inspects address `at` and writes into local `info`.
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);

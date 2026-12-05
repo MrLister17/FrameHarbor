@@ -30,6 +30,9 @@
 # -Borderless   the window over the whole primary screen without a frame, the picture at its own size in the
 #               middle, black around it where the screen is wider (3840x2160 on 5120x2160: 640 columns each side);
 #               without it the window keeps the picture's 16:9 inside the work area (3754x2112 there), scaled.
+# -DualSense    the PS5 build's light bar, adaptive triggers and haptics on a DualSense (VICTORY_DUALSENSE=1);
+# -DualShock    the light bar only on a DualShock 4 (VICTORY_DUALSHOCK=1). Either pad is read over HID
+#               (with rumble) whether or not these are given, so Steam Input is not needed.
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -Fast         the renderer patches and switches measured to save time but still off by default:
@@ -94,7 +97,7 @@
 # -Memory       now the default (play-20261128-014526: 94 % of the budget down to 90 %), kept so
 #               old command lines work; VICTORY_POOL_BLOCK_MB=64 and VICTORY_POOL_EVACUATE=0 undo it.
 #               Sparse blocks whose textures a slot holds are also moved into fuller blocks from 80 %
-#               of the budget (VICTORY_POOL_REPACK, on). Before: blocks of 32 MiB instead of 64 (a
+#               of the budget. Before: blocks of 32 MiB instead of 64 (a
 #               texture that lives long holds half as much; the model in pool.rs gives 6 % less of the
 #               card for the same textures) and, from 80 % of the budget up to the policy's line,
 #               blocks under half full emptied of the textures nothing holds and nothing used for 5 s
@@ -143,15 +146,17 @@ param(
     [string]$Victory,
     [switch]$Safe,
     [switch]$RayTracing,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr3,
+    [ValidateSet('native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$Fsr4K,
+    [ValidateSet('native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$Fsr3,
     [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '4',
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Dlss,
+    [ValidateSet('native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$Dlss,
     [switch]$FrameGen,
     [switch]$DlssFrameGen,
     [ValidateSet('2', '3', '4')][string]$DlssFgMult = '2',
     [switch]$Borderless,
     [switch]$SkipIntro,
+    [switch]$DualSense,
+    [switch]$DualShock,
     [ValidateSet('series-x', 'series-s')][string]$Console,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$Fast,
@@ -209,14 +214,8 @@ if (-not $Nvidia -and -not $NoNvidia) {
 if ($NoNvidia) { $Nvidia = $false }
 if (-not $Warm -and -not $Shaders -and -not $Exe) { Write-Host "-Exe <path of your own copy's executable> is needed (or -Warm, -Shaders)."; exit 1 }
 $settings = @{
-    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'
-    VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
-    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY_COPY = '1'
     VICTORY_AMBIENT = '0.8'
-    # A workaround, not a fix: trees and props vanish for a frame in some sessions, and a run without table
-    # templates (tables made slot by slot, as before them) showed none of it. Not shown to be the cause: runs
-    # with them showed none either. Costs the translating threads time. -More @{VICTORY_TABLE_TEMPLATES='1'}: on.
-    VICTORY_TABLE_TEMPLATES = '0'
     # The title's own 30 fps cap, for steady pacing while the frame takes more than 33 ms at times.
     # -More @{VICTORY_FRAME_INTERVAL_MS='0'} uncaps it, '16.667' for 60 (also live in the menu).
     VICTORY_FRAME_INTERVAL_MS = '33.333'
@@ -266,14 +265,16 @@ if ($DlssFrameGen) {
 }
 if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
 if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
+if ($DualSense) { $settings.VICTORY_DUALSENSE = '1' }
+if ($DualShock) { $settings.VICTORY_DUALSHOCK = '1' }
 if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
-    $settings.VICTORY_CARD_BUFFERS_MIN_MB = '1'; $settings.VICTORY_UP_QUEUE = '1'
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '1024'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
-    $settings.VICTORY_PIPELINE_WAIT_MS = '50'; $settings.VICTORY_PIPELINE_BOOK = '1'
+    $settings.VICTORY_PIPELINE_WAIT_MS = '5'; $settings.VICTORY_PIPELINE_BOOK = '1'
     $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'
     $settings.VICTORY_PRECISE_BARRIERS = '1'
     $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
@@ -304,7 +305,6 @@ if ($SoftPages) {
 }
 if ($Memory) { $settings.VICTORY_POOL_BLOCK_MB = '32'; $settings.VICTORY_POOL_EVACUATE = '1' }
 if ($GpuOpt) {
-    $settings.Remove('VICTORY_CARD_BUFFERS_MIN_MB')
     $settings.VICTORY_JOIN_BARRIERS_MORE = '1'; $settings.VICTORY_JOIN_CLAMP_BARRIERS = '1'
     $settings.VICTORY_TARGET_BARRIERS = '1'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_SUBMIT_PREP = 'full'
@@ -313,7 +313,7 @@ if ($GpuOpt) {
     $settings.VICTORY_NATIVE_FP16 = '1'; $settings.VICTORY_MESH_SPLIT = '0'
     $settings.VICTORY_JOIN_BORROW = '1'
     $settings.VICTORY_POOL_BLOCK_MB = '16'; $settings.VICTORY_RIPE_BLOCKS = '4'
-    $settings.VICTORY_CARD_AWAKE = '0'; $settings.VICTORY_RECOMP = '2'
+    $settings.VICTORY_RECOMP = '2'
     if (-not $RayTracing) { $settings.VICTORY_RT_PRESET = 'nort' }
 }
 if ($Nvidia) {
@@ -323,7 +323,7 @@ if ($Nvidia) {
     $settings.VICTORY_RELAY_COPY = '0'
     $settings.VICTORY_TITLE_CBV_ALIGN = 'all'; $settings.VICTORY_TITLE_RING_PAGES = '96'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
-    $settings.VICTORY_CARD_BUFFERS_MB = '1536'; $settings.VICTORY_CARD_WINDOWS_MB = '0'
+    $settings.VICTORY_CARD_WINDOWS_MB = '0'
     $settings.VICTORY_RIPE_BLOCKS = '0'; $settings.VICTORY_SYNC_FINE = '1'
     $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_NO_BACK_MIN_KB = '1024'
     $settings.VICTORY_NONCOHERENT_NO_BACK = '1'

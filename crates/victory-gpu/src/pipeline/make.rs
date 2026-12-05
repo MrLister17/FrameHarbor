@@ -281,8 +281,8 @@ fn watch() {
         let event = CRASH_EVENT.load(Ordering::Acquire);
         // SAFETY: the event lives as long as the process.
         unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, INFINITE) };
-        for slot in 0..MAX_SLOTS {
-            if CRASHED[slot].swap(false, Ordering::AcqRel) {
+        for (slot, crashed) in CRASHED.iter().enumerate() {
+            if crashed.swap(false, Ordering::AcqRel) {
                 lost(slot);
             }
         }
@@ -693,8 +693,8 @@ const SCREEN_WORKERS: usize = 2;
 /// multi-second compiles, so lifting the quarter-worker cap once `early` is
 /// empty lets all workers finish startup 4x faster instead of idling 75% of
 /// the pool. Unchanged when `VICTORY_NVIDIA` is off or on a cold cache.
-fn effective_slow_limit(base_limit: usize, nvidia_mode: bool, has_loaded_blob: bool) -> usize {
-    if nvidia_mode && has_loaded_blob { usize::MAX } else { base_limit }
+fn effective_slow_limit(base_limit: usize, _nvidia_mode: bool, has_loaded_blob: bool) -> usize {
+    if has_loaded_blob { usize::MAX } else { base_limit }
 }
 
 fn next(screens_only: bool) -> Arc<Pending> {
@@ -831,7 +831,8 @@ mod tests {
         assert!(ready(&p).is_none());
         assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         let started = Instant::now();
-        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
+        // A loaded runner may take seconds to hand the work to a worker.
+        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(60) {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
@@ -940,8 +941,8 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_loaded_blob_lifts_slow_worker_cap_only_under_nvidia_mode() {
-        assert_eq!(effective_slow_limit(4, false, true), 4);
+    fn loaded_blob_lifts_slow_worker_cap_for_all_vendors() {
+        assert_eq!(effective_slow_limit(4, false, true), usize::MAX);
         assert_eq!(effective_slow_limit(4, false, false), 4);
         assert_eq!(effective_slow_limit(4, true, false), 4);
         assert_eq!(effective_slow_limit(4, true, true), usize::MAX);

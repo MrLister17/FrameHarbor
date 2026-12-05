@@ -89,6 +89,7 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+#[cfg(test)]
 fn select_pipelines(
     keys: &[String],
     done: &HashSet<&str>,
@@ -140,12 +141,35 @@ fn select_pipelines_grouped(
     all
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PipelineCounts {
+    used_total: usize,
+    used_missing: usize,
+    known_total: usize,
+    known_missing: usize,
+}
+
+impl PipelineCounts {
+    fn add(&mut self, key: &str, done: &HashSet<&str>, bad: &HashSet<String>, early: &HashSet<&str>) {
+        if bad.contains(key) {
+            return;
+        }
+        let missing = usize::from(!done.contains(key));
+        self.known_total += 1;
+        self.known_missing += missing;
+        if early.contains(key) {
+            self.used_total += 1;
+            self.used_missing += missing;
+        }
+    }
+}
+
 /// Reports shader translation & pipeline warm freshness for the current build
 /// and environment settings on one machine-readable stdout line (`victory warm --check`).
 pub fn check_status() -> Result<()> {
     let dir = folder()?;
     let shaders_dir = dir.with_file_name("shaders");
-    victory_hle::known_pipelines::use_translations(shaders_dir.clone());
+    known::use_sampler_folder(dir.clone());
     let shader_key = victory_hle::modules::d3d12x::translation_key();
     let fingerprint = known::fingerprint();
     let kept = format!("{fingerprint}{KEPT}");
@@ -163,7 +187,6 @@ pub fn check_status() -> Result<()> {
             .ok()
             .is_some_and(|mut it| it.any(|e| e.ok().is_some_and(|e| e.file_name() != "last-build.txt")));
 
-    let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -182,10 +205,9 @@ pub fn check_status() -> Result<()> {
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
 
-    let used_total = keys.iter().filter(|k| early.contains(k.as_str()) && !bad.contains(k.as_str())).count();
-    let used_missing = select_pipelines(&keys, &done, &bad, &early, false, true, None).len();
-    let known_total = keys.iter().filter(|k| !bad.contains(k.as_str())).count();
-    let known_missing = select_pipelines(&keys, &done, &bad, &early, false, false, None).len();
+    let mut counts = PipelineCounts::default();
+    known::visit_keys(&dir, |key| counts.add(key, &done, &bad, &early));
+    let PipelineCounts { used_total, used_missing, known_total, known_missing } = counts;
 
     println!(
         "CACHE_STATUS shaders_fresh={} shaders_any={} shaders_count={} used_total={} used_missing={} known_total={} known_missing={} fp={}",
@@ -951,6 +973,23 @@ mod tests {
             .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()?)
+    }
+
+    #[test]
+    fn frameharbor_cache_probe_counts_match_warm_selection() {
+        let keys = ["used", "used-done", "bad-used", "other", "other-done", "used"]
+            .map(String::from);
+        let done = HashSet::from(["used-done", "other-done"]);
+        let early = HashSet::from(["used", "used-done", "bad-used"]);
+        let bad = HashSet::from([String::from("bad-used")]);
+        let mut counts = PipelineCounts::default();
+        for key in &keys {
+            counts.add(key, &done, &bad, &early);
+        }
+        assert_eq!(counts.known_total, 5);
+        assert_eq!(counts.used_total, 3);
+        assert_eq!(counts.known_missing, select_pipelines(&keys, &done, &bad, &early, false, false, None).len());
+        assert_eq!(counts.used_missing, select_pipelines(&keys, &done, &bad, &early, false, true, None).len());
     }
 
     #[test]

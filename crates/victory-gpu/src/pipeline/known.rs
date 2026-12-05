@@ -239,6 +239,46 @@ pub fn count(dir: &Path) -> usize {
     n
 }
 
+/// Visits cache keys without allocating a string per entry or a result vector.
+pub fn visit_keys(dir: &Path, mut visit: impl FnMut(&str)) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    use std::io::{BufRead, Read};
+    let Ok(file) = std::fs::File::open(dir.join(PIPELINES)) else { return };
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut header = [0u8; 4];
+    while reader.read_exact(&mut header).is_ok() {
+        let size = u32::from_le_bytes(header) as usize;
+        let mut id = [0u8; 16];
+        let id_len = size.min(id.len());
+        if reader.read_exact(&mut id[..id_len]).is_err() {
+            break;
+        }
+        // Discard the payload in bounded chunks. Do not count a record if
+        // a writer has not finished appending it yet.
+        let mut remaining = size - id_len;
+        while remaining != 0 {
+            let Ok(bytes) = reader.fill_buf() else { return };
+            if bytes.is_empty() {
+                return;
+            }
+            let skip = remaining.min(bytes.len());
+            reader.consume(skip);
+            remaining -= skip;
+        }
+        if id_len != id.len() {
+            // Match keys() for short but complete records.
+            visit("");
+            continue;
+        }
+        let mut key = [0u8; 32];
+        for (chunk, byte) in key.chunks_exact_mut(2).zip(id) {
+            chunk[0] = HEX[(byte >> 4) as usize];
+            chunk[1] = HEX[(byte & 15) as usize];
+        }
+        visit(std::str::from_utf8(&key).expect("pipeline keys are ASCII hex"));
+    }
+}
+
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
@@ -365,6 +405,12 @@ pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
 /// not used unless [`use_library`] is also called).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// Preserve host sampler initialization for the fingerprint, without opening
+/// shader bytecode packs for a status check that never uses their contents.
+pub fn use_sampler_folder(dir: PathBuf) {
+    crate::pipeline::samplers::use_folder(dir);
 }
 
 /// Enables `ID3D12PipelineLibrary1` persistence in a warm worker so compiled
@@ -905,6 +951,23 @@ mod fault_log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frameharbor_cache_probe_visits_the_same_complete_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        for payload in [vec![0x4f; 130_000], vec![0x12; 15], vec![0xab; 144]] {
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&payload);
+        }
+        bytes.extend_from_slice(&100u32.to_le_bytes());
+        bytes.extend_from_slice(&[42; 20]); // a partially appended record
+        std::fs::write(tmp.path().join(PIPELINES), bytes).unwrap();
+        let mut visited = Vec::new();
+        visit_keys(tmp.path(), |key| visited.push(key.to_owned()));
+        assert_eq!(visited, keys(tmp.path()));
+        assert_eq!(visited, ["4f".repeat(16), String::new(), "ab".repeat(16)]);
+    }
 
     #[test]
     fn failed_open_retries_before_later_records() {

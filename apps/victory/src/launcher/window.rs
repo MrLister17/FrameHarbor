@@ -2301,8 +2301,6 @@ pub(super) fn cache_updated(window: HWND, health: CacheHealth) {
 }
 
 fn refresh_cache(window: HWND) {
-    with(|s| s.cache = CacheHealth::Checking);
-    again(window);
     probe_cache(window, chosen(window));
 }
 

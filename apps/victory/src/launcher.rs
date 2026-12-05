@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::null;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use choices::Choices;
@@ -39,7 +39,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CANCELLED_CODE: u32 = 0xC000_013A;
 static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
-static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+static CACHE_PROBES: Mutex<LatestProbe<(usize, Choices)>> = Mutex::new(LatestProbe::new());
 static ACTIVE_JOB: Mutex<Option<usize>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -208,14 +208,51 @@ fn cancel() {
     }
 }
 
-/// Checks shader & pipeline cache freshness asynchronously for `c`'s settings.
+/// A burst of edits can leave just one active check and one latest replacement.
+struct LatestProbe<T> {
+    running: bool,
+    pending: Option<T>,
+}
+
+impl<T> LatestProbe<T> {
+    const fn new() -> Self {
+        Self { running: false, pending: None }
+    }
+
+    fn submit(&mut self, request: T) -> Option<T> {
+        if self.running {
+            self.pending = Some(request);
+            None
+        } else {
+            self.running = true;
+            Some(request)
+        }
+    }
+
+    fn finish(&mut self) -> Option<T> {
+        let next = self.pending.take();
+        self.running = next.is_some();
+        next
+    }
+}
+
+/// Checks shader & pipeline cache freshness asynchronously for the latest settings.
 fn probe_cache(window: HWND, c: Choices) {
-    let seq = PROBE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-    let target = window as usize;
-    std::thread::spawn(move || {
+    let mut probes = CACHE_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+    window::cache_updated(window, CacheHealth::Checking);
+    let Some(mut request) = probes.submit((window as usize, c)) else { return };
+    drop(probes);
+    std::thread::spawn(move || loop {
+        let (target, c) = request;
         let health = probe_cache_sync(&c).unwrap_or(CacheHealth::Cold);
-        if PROBE_SEQ.load(Ordering::Acquire) == seq {
+        let mut probes = CACHE_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(next) = probes.finish() {
+            request = next;
+        } else {
+            // Publish under the same mutex as submit so a retired probe cannot
+            // overwrite the Checking state of newer settings.
             window::cache_updated(target as HWND, health);
+            break;
         }
     });
 }
@@ -224,7 +261,7 @@ fn probe_cache_sync(c: &Choices) -> Result<CacheHealth> {
     let here = here();
     let dir = Path::new(&c.exe).parent().filter(|p| p.is_dir()).unwrap_or(&here);
     let home = home()?;
-    let env = job_env(Job::Warm, c, dir, &home, &here, 0)?;
+    let env = job_env_base(Job::Warm, c, dir, &home, 0);
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(&exe);
     cmd.args(["warm", "--check"]);
@@ -407,9 +444,23 @@ fn toml_names_streamline(dir: &Path) -> bool {
         .is_ok_and(|text| text.lines().any(|l| l.trim_start().starts_with("streamline_dir")))
 }
 
-/// Environment for a child job: inherits non-`VICTORY_*` variables plus path
-/// variables, then applies the chosen launch settings.
+/// Environment for a child job with the bundled runtimes provisioned.
 fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u64) -> Result<BTreeMap<String, (String, String)>> {
+    let mut env = job_env_base(job, c, dir, home, stamp);
+    for (key, path) in [
+        ("VICTORY_FIDELITYFX_DIR", if toml_names_fidelityfx(here) { None } else { Some(fidelityfx(home)?) }),
+        ("VICTORY_STREAMLINE_DIR", if toml_names_streamline(here) { None } else { Some(streamline(home)?) }),
+    ] {
+        if let Some(path) = path {
+            env.insert(key.to_owned(), (key.to_owned(), path.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(env)
+}
+
+/// Environment shared with the cache-only probe, which never presents a frame
+/// and does not need to extract or rehash the bundled upscaler DLLs.
+fn job_env_base(job: Job, c: &Choices, dir: &Path, home: &Path, stamp: u64) -> BTreeMap<String, (String, String)> {
     const PATHS: [&str; 6] = [
         "VICTORY_CONFIG",
         "VICTORY_CACHE_DIR",
@@ -434,12 +485,6 @@ fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u
     for (k, v) in c.settings(cfg!(feature = "diagnostics")) {
         put(&k, v);
     }
-    if !toml_names_fidelityfx(here) {
-        put("VICTORY_FIDELITYFX_DIR", fidelityfx(home)?.to_string_lossy().into_owned());
-    }
-    if !toml_names_streamline(here) {
-        put("VICTORY_STREAMLINE_DIR", streamline(home)?.to_string_lossy().into_owned());
-    }
     // Headless shader translation and pipeline warming never present frames or
     // run DLSS; disabling Streamline/NGX init avoids 3+ seconds of wasted DLL
     // loading per worker and prevents Streamline internal samplers from
@@ -456,7 +501,7 @@ fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u
         env.remove("VICTORY_OUTPUT");
         env.remove("VICTORY_ULTRAWIDE");
     }
-    Ok(env)
+    env
 }
 
 /// Resolves the title's data folder (`<data_dir>/<TitleId:08X>`) and lists all
@@ -897,6 +942,19 @@ pub(crate) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frameharbor_cache_probe_coalesces_to_the_latest_requested_settings() {
+        let mut probes = LatestProbe::new();
+        assert_eq!(probes.submit("initial"), Some("initial"));
+        assert_eq!(probes.submit("first edit"), None);
+        assert_eq!(probes.submit("second edit"), None);
+        assert_eq!(probes.finish(), Some("second edit"));
+        assert_eq!(probes.submit("third edit"), None);
+        assert_eq!(probes.finish(), Some("third edit"));
+        assert_eq!(probes.finish(), None);
+        assert_eq!(probes.submit("later request"), Some("later request"));
+    }
 
     #[test]
     fn only_the_restart_code_starts_the_game_again() {

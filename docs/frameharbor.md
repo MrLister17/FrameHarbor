@@ -115,6 +115,17 @@ hitches; keep it off during scored runs. Attribute the delay before changing
 worker counts or texture upload policy. Do not promote beyond preview until
 the same route is visually complete and close to a steady 30 rendered FPS.
 
+## Launcher cache checks
+
+The launcher keeps one cache check in flight and queues only the most recent
+settings when several controls change quickly. A cache check still validates
+the active GPU and driver fingerprint, shader stamp, used pipeline list, and
+quarantined entries. It reads pipeline records in bounded chunks and counts
+them once without sorting. It does not open shader bytecode packs or unpack
+bundled upscaler DLLs just to display cache status. Actual warm and play jobs
+still use their existing paths. This affects launcher startup and settings
+refreshes, not in-game rendering or save handling.
+
 ## Verification and limits
 
 Policy unit tests exercise opt-in behavior, overload boundaries, and scratch

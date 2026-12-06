@@ -299,6 +299,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+        if kind & MEM_WRITE_WATCH != 0 {
+            victory_gpu::title_memory_watched(at as usize, size);
+        }
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -313,7 +316,6 @@ pub extern "system" fn XMemVirtualAlloc(
     // buffers placed there. Only the GPU reads and writes it
     // (`victory_gpu::title_memory_gpu_only`, `VICTORY_GPU_ONLY`).
     if !at.is_null() && asked == GPU_ONLY_PROTECTION && asked_kind == GPU_ONLY_KIND && flags == GPU_ONLY_FLAGS {
-        record_gpu_only_range(at as usize, size);
         victory_gpu::title_memory_gpu_only(at as usize, size);
     }
     // Write-combined memory (counted: how much of what is put back lies in
@@ -518,41 +520,6 @@ fn low_map() -> String {
 const GPU_ONLY_PROTECTION: u32 = 0x2404;
 const GPU_ONLY_KIND: u32 = 0x2040_2000;
 const GPU_ONLY_FLAGS: u64 = 0x23;
-
-static GPU_ONLY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static GPU_ONLY_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-fn record_gpu_only_range(base: usize, size: usize) {
-    if size == 0 {
-        return;
-    }
-    let mut ranges = GPU_ONLY_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    ranges.push((base, base.saturating_add(size)));
-    GPU_ONLY_ANY.store(true, Ordering::Release);
-}
-
-fn is_gpu_only_range(base: usize, len: usize) -> bool {
-    if !GPU_ONLY_ANY.load(Ordering::Acquire) || len == 0 {
-        return false;
-    }
-    let end = base.saturating_add(len);
-    GPU_ONLY_RANGES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(start, stop)| base >= start && end <= stop)
-}
-
-/// Fallback handler for an unexpected CPU access inside the GPU-only RT
-/// aliasing pool (whose section views skip eager `MEM_COMMIT` to save ~1 GiB
-/// of OS commit charge): commits just the touched 64 KiB page on demand.
-pub(super) fn commit_gpu_only_fault(at: usize) -> bool {
-    let page = at - at % PAGE;
-    if !is_gpu_only_range(page, PAGE) {
-        return false;
-    }
-    commit(page, PAGE)
-}
 /// The console protection's bit for memory the CPU reaches write-combined.
 const WRITE_COMBINED: u32 = 0x400;
 
@@ -1311,6 +1278,9 @@ impl View {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
+        for p in slice.index..slice.index + n {
+            slice.section.committed[p / 64].fetch_or(1 << (p % 64), std::sync::atomic::Ordering::AcqRel);
+        }
         Some(view)
     }
 
@@ -1574,8 +1544,13 @@ pub(crate) fn streamed(at: usize, len: usize) -> bool {
 }
 
 /// [`soft::coming_into`], for DirectStorage's page lists.
-pub(crate) fn coming_into(pages: &[usize], offset: usize, len: usize) -> Option<victory_gpu::Coming> {
+pub(crate) fn coming_into(pages: &[usize], offset: usize, len: usize) -> soft::ComingGuard {
     soft::coming_into(pages, offset, len)
+}
+
+/// [`soft::coming_for_address`], for DirectStorage's address destinations.
+pub(crate) fn coming_for_address(at: usize, len: usize) -> soft::ComingGuard {
+    soft::coming_for_address(at, len)
 }
 
 /// [`soft::behind`], for a destination of DirectStorage's.
@@ -1686,13 +1661,18 @@ const fn lean() -> bool {
 /// thread that is below normal to above it (`VICTORY_STREAM_PRIORITY=0`:
 /// left as the title set it).
 pub(crate) fn lift_thread() {
+    static LIFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*LIFT.get_or_init(|| std::env::var_os("VICTORY_STREAM_PRIORITY").is_none_or(|v| v != "0")) {
+        return;
+    }
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_IDLE,
     };
     // SAFETY: plain calls on this thread.
     unsafe {
         let thread = GetCurrentThread();
-        if matches!(GetThreadPriority(thread), -2..0) {
+        let prio = GetThreadPriority(thread);
+        if prio == THREAD_PRIORITY_IDLE || matches!(prio, -2..0) {
             SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
@@ -1807,6 +1787,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    lift_thread();
     // The table of streamed pages off: the maps of 11:55 (docs/streaming-paths.md).
     if legacy::on() {
         return legacy::map_physical_pages(address, n, pages);
@@ -3220,10 +3201,7 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
         );
         return false;
     }
-    // GPU-only render-target aliasing pool: never read or written by CPU code
-    // (`VICTORY_GPU_ONLY=1`), so skip eager `MEM_COMMIT` (saves ~1 GiB OS
-    // commit); any unexpected CPU access faults into `commit_gpu_only_fault`.
-    if !is_gpu_only_range(base, len) && !slice.section.commit_shown(slice.index, base, len) {
+    if !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;

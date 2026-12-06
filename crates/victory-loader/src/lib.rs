@@ -22,15 +22,22 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod camera_hook;
+#[cfg(windows)]
 pub mod console_insn;
 pub mod constant_ring;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+#[cfg(windows)]
+pub mod detour;
 pub mod detail;
 pub mod dualsense;
 pub mod frame_rate;
+#[cfg(windows)]
+pub mod memory_budget;
 pub mod glass_ssr;
+pub mod graphics_menu;
 pub mod haptics;
 #[cfg(windows)]
 mod minidump;
@@ -46,6 +53,7 @@ pub mod queue_hook;
 pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
+pub mod telemetry;
 pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
@@ -61,6 +69,13 @@ pub mod tls;
 mod ps5_rumble;
 #[cfg(windows)]
 mod vehicle_notch;
+/// In tests, DLL loads are held off while a test writes a minidump of this
+/// process: a dump suspends every thread, and a thread suspended inside
+/// `LoadLibraryEx` holds the loader lock the dump needs. Loads take it for
+/// reading (loads stay parallel); the dump test takes it for writing once.
+#[cfg(all(test, windows))]
+pub(crate) static TEST_LOAD_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// The title's TLS index and its rewritten TLS-array loads, for code of
 /// ours that reads the title's thread-local data or compares its code.
 #[cfg(windows)]
@@ -100,3 +115,4 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+

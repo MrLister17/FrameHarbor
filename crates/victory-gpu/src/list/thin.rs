@@ -182,24 +182,6 @@ impl Front {
         if self.closed {
             return;
         }
-        // Fast path for empty command lists (e.g. hundreds of boot-time pool
-        // lists created and immediately closed with zero recorded commands):
-        // mark done without allocating a 1+ MB D3D12 `HostList`/CommandAllocator.
-        if let Some(recording) = &self.recording
-            && self.words.len() == 2
-            && (self.words[0] & 0xffff) == RESET
-        {
-            let mut inner = held(&recording.inner);
-            if inner.back == 0 && inner.chunks.is_empty() && !inner.scheduled {
-                inner.closed = true;
-                recording.done.store(true, Release);
-                recording.moved.notify_all();
-                drop(inner);
-                self.words.clear();
-                self.closed = true;
-                return;
-            }
-        }
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
@@ -1128,16 +1110,6 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            // Drop any unsubmitted `HostList` (D3D12 command allocator) before
-            // caching the backing shell in `BACKS`, so abandoned recordings do
-            // not hoard hundreds of MB of command allocators.
-            // SAFETY: `inner.back` is exclusively owned by this dropped `Recording`.
-            unsafe {
-                let back = &mut *(inner.back as *mut List);
-                back.host = None;
-                back.earlier.clear();
-                back.gate.clear();
-            }
             const BACKS_MOST: usize = 256;
             let keep = {
                 let mut backs = held(&BACKS);
@@ -1177,7 +1149,14 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let requested = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = match crate::cores::list_other_cpus() {
+        Some(cap) if requested > cap => {
+            tracing::info!(requested, cap, "capping list translators to non-fast CPU set count (VICTORY_LIST_OTHER=1)");
+            cap
+        }
+        _ => requested,
+    };
     for i in 0..threads {
         let worker = move || {
             crate::cores::translates();

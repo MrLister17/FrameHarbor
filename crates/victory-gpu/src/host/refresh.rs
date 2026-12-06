@@ -706,7 +706,6 @@ impl Batch {
             struct Lists(*const *const HostList, usize);
             // SAFETY: the lists outlive the call, which waits for every job.
             unsafe impl Send for Lists {}
-            // SAFETY: the lists outlive the call, which waits for every job.
             unsafe impl Sync for Lists {}
             let lists: Vec<*const HostList> = runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
             let at = Lists(lists.as_ptr(), lists.len());
@@ -757,8 +756,10 @@ impl Batch {
                         touches.push(Touch::Refresh(key, *at, *at + *len));
                     }
                     Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(upload) if wide_textures() && self.texture_due(&upload.staging) => {
-                        due.push(upload.staging.clone());
+                    Step::Texture(upload) if wide_textures() => {
+                        if self.texture_due(&upload.staging) {
+                            due.push(upload.staging.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -824,10 +825,12 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        if spans.len() > 1 {
+        let _soft_preguarded = if spans.len() > 1 {
             let sr: Vec<(usize, usize)> = spans.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
-            if !sr.is_empty() { crate::soft::guard_views_ranges(&sr); }
-        }
+            (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
+        } else {
+            None
+        };
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         longest_first(&mut spans);
@@ -893,12 +896,12 @@ impl Batch {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        if due.len() >= 2 {
+        let _soft_preguarded = if due.len() >= 2 {
             let sr: Vec<(usize, usize)> = due.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
-            if !sr.is_empty() {
-                crate::soft::guard_views_ranges(&sr);
-            }
-        }
+            (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
+        } else {
+            None
+        };
         refresh_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
             if !shadow.nothing_new(*from, *to - *from) {
@@ -1033,12 +1036,12 @@ impl Batch {
                 // A number to a free thread, not a job to each copy.
                 let mut refreshes = std::mem::take(&mut self.refreshes);
                 longest_first(&mut refreshes);
-                if refreshes.len() >= 2 {
+                let _soft_preguarded = if refreshes.len() >= 2 {
                     let sr: Vec<(usize, usize)> = refreshes.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
-                    if !sr.is_empty() {
-                        crate::soft::guard_views_ranges(&sr);
-                    }
-                }
+                    (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
+                } else {
+                    None
+                };
                 // Leading multi-megabyte refreshes (the big heaps, sorted
                 // longest_first) would otherwise run on a single thread inside
                 // `refresh_each` (`IN_WIDE=true` blocks `Shadow::take_all`
@@ -1178,9 +1181,8 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
         let remaining = len - offset;
-        // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct where all-zero bits are valid.
+        // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `VirtualQuery` inspects address `at` and writes into local `info`.
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);

@@ -19,6 +19,13 @@
 //! generation of our own (`VICTORY_FSR_FRAMEGEN`, `victory_gpu::framegen`)
 //! takes each upscaling's depth, motion vectors and camera values for its
 //! prepare pass, recorded right behind it on the title's list.
+//!
+//! FSR 4's own exposure and the pre-exposure it is told can be changed
+//! (`VICTORY_FSR_AUTO_EXPOSURE`, `VICTORY_FSR_PRE_EXPOSURE`; each off without
+//! it) from lobomfz/VIctory-xmem PR #442 (GPL-3.0, head 66ca20c). There, FSR
+//! 4's INT8 build (RDNA 3) rendered shade at about half its brightness; made
+//! without its own exposure, or given a pre-exposure of 0.25, the shade came
+//! back level. RDNA 4 was not verified there, so both stay off by default.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -671,7 +678,7 @@ fn newest_3_1(offered: &[(u64, String)]) -> Option<usize> {
 /// 3.1 the newest FSR 3.1 (even where the card has FSR 4); for 4, FSR 4.1.2
 /// where there is one, otherwise the newest 3.1 (which runs on any D3D12
 /// card; AMD offers 4 on few). Without one, what was offered is said.
-fn choose(mut offered: Vec<(u64, String)>, wanted: FsrVersion) -> Result<(u64, String), String> {
+fn choose(offered: Vec<(u64, String)>, wanted: FsrVersion) -> Result<(u64, String), String> {
     let at = match wanted {
         FsrVersion::Fsr4 => offered
             .iter()
@@ -679,10 +686,8 @@ fn choose(mut offered: Vec<(u64, String)>, wanted: FsrVersion) -> Result<(u64, S
             .or_else(|| newest_3_1(&offered)),
         FsrVersion::Fsr3_1 => newest_3_1(&offered),
     };
-    if let Some(at) = at
-        && at < offered.len()
-    {
-        return Ok(offered.swap_remove(at));
+    if let Some(at) = at {
+        return Ok(offered.into_iter().nth(at).unwrap());
     }
     let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
     let names = if names.is_empty() { "nothing".into() } else { names.join(", ") };
@@ -727,6 +732,79 @@ fn host_state(state: u32) -> Option<u32> {
         0x200 => 0x10,    // depth write
         _ => return None, // generic read, indirect arguments
     })
+}
+
+/// The upscaler's own exposure: a creation flag the title sets (its flags are
+/// 0x29: HDR, inverted depth, own exposure).
+const AUTO_EXPOSURE: u32 = 0x20;
+
+/// `VICTORY_FSR_AUTO_EXPOSURE=0`: the host's upscaler is made without its own
+/// exposure, which the title asks for. FSR 4's INT8 build (RDNA 3) works its
+/// input out with it and the shade comes out at about half its brightness;
+/// without it, at 1 (or with the pre-exposure below), it comes out at 80-90%.
+/// Unset, empty or `1`: off; anything else is ignored, said why.
+fn without_auto_exposure() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_AUTO_EXPOSURE").ok();
+        match auto_exposure_off(set.as_deref()) {
+            Some(true) => {
+                tracing::info!("FidelityFX: the upscaler is made without its own exposure (VICTORY_FSR_AUTO_EXPOSURE=0)");
+                true
+            }
+            Some(false) => false,
+            None => {
+                tracing::warn!(
+                    value = set.as_deref().unwrap_or(""),
+                    "VICTORY_FSR_AUTO_EXPOSURE ignored: only 0 turns the upscaler's own exposure off"
+                );
+                false
+            }
+        }
+    })
+}
+
+/// What `VICTORY_FSR_AUTO_EXPOSURE` says: `Some(true)` for `0` (made without
+/// its own exposure), `Some(false)` for unset, empty or `1`, `None` for a
+/// value it does not take (said why by [`without_auto_exposure`]).
+fn auto_exposure_off(set: Option<&str>) -> Option<bool> {
+    match set.map(str::trim) {
+        None | Some("" | "1") => Some(false),
+        Some("0") => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// `VICTORY_FSR_PRE_EXPOSURE=<value>`: the pre-exposure every upscaling
+/// tells the host, in place of the title's (it sends 1). The upscaler divides
+/// its input by it and multiplies its output by it again, so the picture keeps
+/// its level; below 1 it works on brighter values, which FSR 4's INT8 build
+/// keeps more of in the shade (0.25 with `VICTORY_FSR_AUTO_EXPOSURE=0`: the
+/// shade as without FSR). Unset or empty: the title's own; a value that is not
+/// a number above 0 is ignored, said why.
+fn pre_exposure() -> Option<f32> {
+    static PRE: OnceLock<Option<f32>> = OnceLock::new();
+    *PRE.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_PRE_EXPOSURE").ok();
+        if set.as_deref().unwrap_or("").trim().is_empty() {
+            return None;
+        }
+        let pre = pre_exposure_value(set.as_deref());
+        match pre {
+            Some(pre) => tracing::info!(pre, "FidelityFX: pre-exposure set (VICTORY_FSR_PRE_EXPOSURE)"),
+            None => tracing::warn!(
+                value = set.as_deref().unwrap_or("").trim(),
+                "VICTORY_FSR_PRE_EXPOSURE ignored: it takes a number above 0 (0 does not turn it off); the title's own is kept"
+            ),
+        }
+        pre
+    })
+}
+
+/// `spec` as a pre-exposure: a finite number above 0; unset or empty is
+/// `None` (the title's own).
+fn pre_exposure_value(spec: Option<&str>) -> Option<f32> {
+    spec?.trim().parse::<f32>().ok().filter(|pre| pre.is_finite() && *pre > 0.0)
 }
 
 fn halton(mut index: i32, base: i32) -> f32 {
@@ -814,6 +892,9 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
+    if without_auto_exposure() {
+        upscale.flags &= !AUTO_EXPOSURE;
+    }
     let mut backend = Box::new(Backend {
         header: Header {
             kind: HOST_BACKEND,
@@ -866,7 +947,6 @@ extern "C" fn ffxCreateContext(
         return NO_PROVIDER;
     }
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
-    let handle = unsafe { *context } as usize;
     tracing::info!(
         provider = name.as_deref().unwrap_or("?"),
         id = format_args!("{:#x}", version.id),
@@ -876,7 +956,7 @@ extern "C" fn ffxCreateContext(
         "FidelityFX: upscaler context on the host"
     );
     CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        handle,
+        unsafe { *context } as usize,
         Arc::new(Context {
             live: Mutex::new(true),
             first_dispatch: std::sync::Once::new(),
@@ -936,10 +1016,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     // The guest releases a context after submitting its frames. The host
     // may still be executing their lists, even after guest Execute returns.
     victory_gpu::external::finish_submitted();
-    let code = victory_gpu::external::measured_card("FidelityFX upscaler contexts", || {
-        // SAFETY: live host context verified in `CONTEXTS` and submitted GPU work has finished.
-        unsafe { (host.destroy)(context, memory) }
-    });
+    let code = victory_gpu::external::measured_card("FidelityFX upscaler contexts", || unsafe { (host.destroy)(context, memory) });
     if code == OK {
         *live = false;
         *ctx.other.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -978,11 +1055,9 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
                 let q = unsafe { *desc.cast::<GetRenderResolution>() };
                 let (rw, rh) = dlss_render_resolution(q.display_width, q.display_height, q.quality_mode);
                 if !q.out_render_width.is_null() {
-                    // SAFETY: non-null caller output pointer for render width.
                     unsafe { *q.out_render_width = rw };
                 }
                 if !q.out_render_height.is_null() {
-                    // SAFETY: non-null caller output pointer for render height.
                     unsafe { *q.out_render_height = rh };
                 }
                 return OK;
@@ -997,7 +1072,6 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
                 };
                 let phases = (8.0 * ratio * ratio).ceil().max(8.0) as i32;
                 if !q.out_phase_count.is_null() {
-                    // SAFETY: non-null caller output pointer for jitter phase count.
                     unsafe { *q.out_phase_count = phases };
                 }
                 return OK;
@@ -1008,11 +1082,9 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
                 let count = q.phase_count.max(1);
                 let phase = q.index.rem_euclid(count) + 1;
                 if !q.out_x.is_null() {
-                    // SAFETY: non-null caller output pointer for jitter X offset.
                     unsafe { *q.out_x = halton(phase, 2) - 0.5 };
                 }
                 if !q.out_y.is_null() {
-                    // SAFETY: non-null caller output pointer for jitter Y offset.
                     unsafe { *q.out_y = halton(phase, 3) - 0.5 };
                 }
                 return OK;
@@ -1022,7 +1094,6 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
                 let q = unsafe { *desc.cast::<MemoryUsageWithDevice>() };
                 if !q.usage.is_null() {
                     let vram = victory_gpu::dlss::dlss_estimated_vram_bytes();
-                    // SAFETY: non-null caller output pointer for `FfxEffectMemoryUsage` (`[u64; 2]`).
                     unsafe { *q.usage.cast::<[u64; 2]>() = [vram, 0] };
                 }
                 return OK;
@@ -1032,7 +1103,6 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
                 let q = unsafe { *desc.cast::<GpuMemoryUsageQuery>() };
                 if !q.usage.is_null() {
                     let vram = victory_gpu::dlss::dlss_estimated_vram_bytes();
-                    // SAFETY: non-null caller output pointer for `FfxEffectMemoryUsage` (`[u64; 2]`).
                     unsafe { *q.usage = [vram, 0] };
                 }
                 return OK;
@@ -1041,17 +1111,13 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
                 // SAFETY: matches `ffxQueryDescGetVersions`.
                 let q = unsafe { *desc.cast::<GetVersions>() };
                 if !q.count.is_null() {
-                    // SAFETY: non-null caller input/output version count pointer.
                     let cap = unsafe { *q.count };
-                    // SAFETY: non-null caller input/output version count pointer.
                     unsafe { *q.count = 1 };
                     if cap >= 1 {
                         if !q.ids.is_null() {
-                            // SAFETY: non-null caller output array with capacity `cap >= 1`.
                             unsafe { *q.ids = 1 };
                         }
                         if !q.names.is_null() {
-                            // SAFETY: non-null caller output array with capacity `cap >= 1`; static C string lives forever.
                             unsafe { *q.names = c"DLSS".as_ptr() };
                         }
                     }
@@ -1079,17 +1145,13 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // Substitute the native device; the SDK returns values through the
     // title's original output pointers in both request structures.
     if kind == GET_VERSIONS {
-        // SAFETY: `desc` has kind `GET_VERSIONS`, matching `GetVersions`.
         let mut query = unsafe { *desc.cast::<GetVersions>() };
         query.device = host.device.as_raw();
-        // SAFETY: `query` holds a live native device pointer and the title's output pointers.
         return unsafe { (host.query)(context, &mut query.header) };
     }
     if kind == MEMORY_USAGE_WITH_DEVICE {
-        // SAFETY: `desc` has kind `MEMORY_USAGE_WITH_DEVICE`, matching `MemoryUsageWithDevice`.
         let mut query = unsafe { *desc.cast::<MemoryUsageWithDevice>() };
         query.device = host.device.as_raw();
-        // SAFETY: `query` holds a live native device pointer and the title's output pointer.
         return unsafe { (host.query)(context, &mut query.header) };
     }
     // SAFETY: as above.
@@ -1422,7 +1484,6 @@ fn record_dispatch(
             );
             return PARAMETER;
         };
-        // SAFETY: `texture` is a live host ID3D12Resource obtained from the command list.
         let desc = unsafe { texture.GetDesc() };
         backing_extents[index] = Some((desc.Width, desc.Height));
         let needed = minimum_extent(
@@ -1450,6 +1511,9 @@ fn record_dispatch(
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
+    if let Some(pre) = pre_exposure() {
+        dispatch.settings[3] = pre.to_bits();
+    }
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
@@ -1460,6 +1524,8 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(provider = host.provider_name, render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                pre_exposure = f32::from_bits(dispatch.settings[3]),
+                flags = format_args!("{:#x}", ctx.creation.description.flags),
                 "FidelityFX recorded the title's temporal dispatch");
             victory_gpu::overlay::set_upscaler(format!(
                 "AMD FSR {} (PC FidelityFX) · {}×{} → {}×{}",
@@ -1762,5 +1828,33 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    /// The exposure switches: `VICTORY_FSR_AUTO_EXPOSURE=0` clears only the
+    /// own-exposure flag, and a pre-exposure above 0 replaces the title's;
+    /// everything else is ignored, said why.
+    #[test]
+    fn the_exposure_switches_parse_and_clear_the_right_flag() {
+        // The title's 0x29 keeps HDR and inverted depth when own exposure goes.
+        assert_eq!(AUTO_EXPOSURE, 0x20);
+        assert_eq!(0x29 & !AUTO_EXPOSURE, 0x9);
+        assert_eq!(auto_exposure_off(None), Some(false));
+        for set in ["", " ", "1", " 1 "] {
+            assert_eq!(auto_exposure_off(Some(set)), Some(false), "{set:?}");
+        }
+        for set in ["0", " 0 "] {
+            assert_eq!(auto_exposure_off(Some(set)), Some(true), "{set:?}");
+        }
+        for set in ["2", "off", "false", "no", "ON"] {
+            assert_eq!(auto_exposure_off(Some(set)), None, "{set:?}");
+        }
+        assert_eq!(pre_exposure_value(None), None);
+        assert_eq!(pre_exposure_value(Some("")), None);
+        assert_eq!(pre_exposure_value(Some("0.25")), Some(0.25));
+        assert_eq!(pre_exposure_value(Some(" 2 ")), Some(2.0));
+        assert_eq!(pre_exposure_value(Some("1")), Some(1.0));
+        for set in ["0", "0.0", "-1", "nan", "inf", "abc"] {
+            assert_eq!(pre_exposure_value(Some(set)), None, "{set:?}");
+        }
     }
 }

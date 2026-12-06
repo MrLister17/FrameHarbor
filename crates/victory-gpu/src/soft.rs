@@ -415,6 +415,7 @@ fn note_as(pages: &[usize], seen: Seen, stamped: bool) {
     if pages.is_empty() {
         return;
     }
+    crate::finals::end_pages(pages, PAGE);
     match seen {
         Seen::Done => {
             if !stamped {
@@ -697,9 +698,14 @@ static COMING_BITS: Bits = Bits::new();
 /// texture readers can detect a DirectStorage write that started and finished
 /// during a read without taking a lock on the common path.
 static COMING_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Capacity of [`COMING_RECENT`] (power of two). Under heavy DirectStorage
+/// bursts (>3,000 requests/s) a 64-entry ring overflowed within ~20 ms and
+/// caused spurious `coming_since()` aborts on unrelated textures.
+const COMING_RECENT_LEN: usize = 1024;
+const COMING_RECENT_MASK: usize = COMING_RECENT_LEN - 1;
 /// Recent `(first_page, last_page, seq)` spans started by [`title_memory_coming`].
-static COMING_RECENT: std::sync::Mutex<([(usize, usize, u64); 64], usize)> =
-    std::sync::Mutex::new(([(0, 0, 0); 64], 0));
+static COMING_RECENT: std::sync::Mutex<([(usize, usize, u64); COMING_RECENT_LEN], usize)> =
+    std::sync::Mutex::new(([(0, 0, 0); COMING_RECENT_LEN], 0));
 
 /// Bytes are being written into title memory until this goes
 /// ([`title_memory_coming`]).
@@ -730,7 +736,7 @@ pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
         for &(first, last) in &ranges {
             let slot = recent.1;
             recent.0[slot] = (first, last, seq);
-            recent.1 = (slot + 1) & 63;
+            recent.1 = (slot + 1) & COMING_RECENT_MASK;
         }
     }
     Coming(ranges)
@@ -763,6 +769,22 @@ pub(crate) fn coming_seq() -> u64 {
     COMING_SEQ.load(Ordering::Acquire)
 }
 
+/// Records that a concurrent DirectStorage write or soft-table remap raced with
+/// a read of `[at, at + len)`, bumping [`COMING_SEQ`] so any in-progress
+/// `coming_since()` check aborts instead of detiling torn or half-written bytes.
+pub fn title_memory_coming_raced(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE);
+    let seq = COMING_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = recent.1;
+    recent.0[slot] = (first, last, seq);
+    recent.1 = (slot + 1) & COMING_RECENT_MASK;
+}
+
 /// Whether bytes are currently coming into `[start, end)` or began coming into
 /// any page of `[start, end)` after `before` ([`coming_seq`]).
 pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
@@ -774,7 +796,7 @@ pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
     if now == before {
         return false;
     }
-    if now.saturating_sub(before) > 64 {
+    if now.saturating_sub(before) > COMING_RECENT_LEN as u64 {
         return true;
     }
     let recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1074,15 +1096,54 @@ fn guard_views(start: usize, end: usize, told: bool) {
     settle(&waiting, |page| open.contains(&page));
 }
 
+/// Sorted, merged 64 KiB page ranges `[first, last)` pre-guarded by
+/// [`guard_views_ranges_scoped`] for an active refresh batch. While a scope is
+/// active, [`guard_elsewhere`] skips re-running `guard_soft_aliases` for spans
+/// wholly covered by one of these ranges (any fault that opens an alias view
+/// in between already stamps the affected soft pages via [`view_opened`] ->
+/// `Seen::Opening`, so [`writes`] and [`merge`] still see it).
+static PREGUARDED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PREGUARDED: RwLock<Vec<(u64, Vec<(usize, usize)>)>> = RwLock::new(Vec::new());
+static PREGUARDED_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct PreguardedGuard(Option<u64>);
+
+impl Drop for PreguardedGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.0.take() else {
+            return;
+        };
+        let mut scopes = PREGUARDED.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = scopes.iter().position(|(sid, _)| *sid == id) {
+            scopes.swap_remove(pos);
+        }
+        if scopes.is_empty() {
+            PREGUARDED_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn is_preguarded(start: usize, end: usize) -> bool {
+    if !PREGUARDED_ACTIVE.load(Ordering::Acquire) || start >= end {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let scopes = PREGUARDED.read().unwrap_or_else(|e| e.into_inner());
+    scopes.iter().any(|(_, merged)| {
+        let idx = merged.partition_point(|&(s, _)| s <= first);
+        idx > 0 && merged[idx - 1].1 >= last
+    })
+}
+
 /// Bulk version of [`guard_views`] (`told = true`) over many `[start, end)`
-/// spans at once (called from `Batch::refresh_spans` before fanning out to
-/// refresh workers): merges touching spans, collects waiting pages once, and
-/// issues ONE coalesced `watch::guard_soft_aliases_ranges` call so contiguous
-/// 64 KiB page-pool blocks share a single `VirtualProtect` TLB shootdown and
-/// refresh workers do not race for `BUSY` claims on overlapping pool blocks.
-pub(crate) fn guard_views_ranges(ranges: &[(usize, usize)]) {
+/// spans at once (called from `Batch::refresh_spans` / `Batch::flush` before
+/// fanning out to refresh workers): merges touching spans, collects waiting
+/// pages once, issues ONE coalesced `watch::guard_soft_aliases_ranges` call,
+/// and returns a RAII scope so worker threads inside `refresh_each` skip
+/// redundant per-span `guard_soft_aliases` calls over the same ranges.
+pub(crate) fn guard_views_ranges_scoped(ranges: &[(usize, usize)]) -> PreguardedGuard {
     if !ANY.load(Ordering::Acquire) || ranges.is_empty() || every_time() {
-        return;
+        return PreguardedGuard(None);
     }
     let mut page_ranges: Vec<(usize, usize)> = ranges
         .iter()
@@ -1090,7 +1151,7 @@ pub(crate) fn guard_views_ranges(ranges: &[(usize, usize)]) {
         .map(|&(s, e)| (s / PAGE, e.div_ceil(PAGE)))
         .collect();
     if page_ranges.is_empty() {
-        return;
+        return PreguardedGuard(None);
     }
     page_ranges.sort_unstable();
     let mut w = 0usize;
@@ -1131,6 +1192,14 @@ pub(crate) fn guard_views_ranges(ranges: &[(usize, usize)]) {
     note_stamped(&done, Seen::Done);
     note_stamped(&open, Seen::Open);
     settle(&waiting_all, |page| open.binary_search(&page).is_ok());
+
+    let id = PREGUARDED_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut scopes = PREGUARDED.write().unwrap_or_else(|e| e.into_inner());
+        scopes.push((id, page_ranges));
+        PREGUARDED_ACTIVE.store(true, Ordering::Release);
+    }
+    PreguardedGuard(Some(id))
 }
 
 /// Before an answer about `[start, end)` ([`writes`], [`before_merge`]):
@@ -1141,6 +1210,9 @@ fn guard_elsewhere(start: usize, end: usize) {
             .filter(|&page| SOFT.get(page))
             .collect();
         note(&pages, Seen::Done);
+        return;
+    }
+    if is_preguarded(start, end) {
         return;
     }
     guard_views(start, end, true);
@@ -1419,6 +1491,44 @@ pub(crate) fn fault(at: usize, write: bool, pc: usize) -> bool {
         COUNTS[2].fetch_add(1, Ordering::Relaxed);
     }
     done
+}
+
+#[cfg(test)]
+mod preguarded_tests {
+    use super::*;
+
+    #[test]
+    fn preguarded_scope_covers_subranges_and_clears_on_drop() {
+        let base = 0x10_0000_0000usize;
+        let id = PREGUARDED_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut scopes = PREGUARDED.write().unwrap_or_else(|e| e.into_inner());
+            scopes.push((id, vec![(base / PAGE, base / PAGE + 4), (base / PAGE + 8, base / PAGE + 10)]));
+            PREGUARDED_ACTIVE.store(true, Ordering::Release);
+        }
+        let guard = PreguardedGuard(Some(id));
+        assert!(is_preguarded(base, base + 4 * PAGE));
+        assert!(is_preguarded(base + 128, base + 2 * PAGE - 64));
+        assert!(is_preguarded(base + 8 * PAGE, base + 10 * PAGE));
+        assert!(!is_preguarded(base + 3 * PAGE, base + 5 * PAGE));
+        assert!(!is_preguarded(base + 4 * PAGE, base + 8 * PAGE));
+        drop(guard);
+        assert!(!is_preguarded(base, base + PAGE));
+    }
+
+    #[test]
+    fn coming_ring_handles_high_concurrency_without_overflow() {
+        let mark = coming_seq();
+        let base = 0x20_0000_0000usize;
+        let unrelated = 0x30_0000_0000usize;
+        let mut guards = Vec::new();
+        for i in 0..200 {
+            guards.push(title_memory_coming(&[(base + i * PAGE, PAGE)]));
+        }
+        assert!(coming_since(base, base + PAGE, mark));
+        assert!(!coming_since(unrelated, unrelated + PAGE, mark));
+        drop(guards);
+    }
 }
 
 #[cfg(test)]

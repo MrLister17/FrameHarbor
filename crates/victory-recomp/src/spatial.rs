@@ -17,15 +17,29 @@
 //!    completely when the 8-lane match mask is zero and scatters only active
 //!    lanes via `trailing_zeros()`.
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
 use super::{FunctionTarget, RecompStatus};
 
 /// Image RVA of `vic_SpatialRadiusCullAvx2` (`0x1454c03e0 - 0x140000000`).
 pub const SPATIAL_RADIUS_CULL_RVA: usize = 0x54c_03e0;
+/// Image RVA of `CULL_AdvanceSpatialGridIterator` (`0x144eaa760 - 0x140000000`).
+pub const ADVANCE_SPATIAL_GRID_ITER_RVA: usize = 0x4ea_a760;
+
+const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
+const BITSET_VTABLE_FN_B_RVA: usize = 0x23c_73d0;
+
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// Verified 24-byte prologue of `vic_SpatialRadiusCullAvx2` (`0x1454c03e0..0x1454c03f8`).
 pub(crate) const SPATIAL_RADIUS_CULL_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x30,
     0xc5, 0x78, 0x29, 0x44, 0x24, 0x20, 0xc5, 0xf8, 0x29, 0x7c, 0x24, 0x10,
+];
+
+pub(crate) const ADVANCE_SPATIAL_GRID_ITER_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xc8,
+    0x48, 0x8d, 0x35, 0xcd,
 ];
 
 /// Title SoA spatial grid descriptor passed in `r9`.
@@ -82,11 +96,8 @@ unsafe fn spatial_radius_cull_avx512(
         // SAFETY: title guarantees 8-float chunks up to `end_chunk * 8` are readable.
         // Using unaligned loads because title SoA arrays are 32-byte aligned, not necessarily 64-byte.
         let vx = unsafe { _mm512_loadu_ps(xs.add(elem_off)) };
-        // SAFETY: `elem_off + 16 <= end_chunk * 8`; title guarantees `ys` is readable over that range.
         let vy = unsafe { _mm512_loadu_ps(ys.add(elem_off)) };
-        // SAFETY: `elem_off + 16 <= end_chunk * 8`; title guarantees `zs` is readable over that range.
         let vz = unsafe { _mm512_loadu_ps(zs.add(elem_off)) };
-        // SAFETY: `elem_off + 16 <= end_chunk * 8`; title guarantees `r_sq_ptr` is readable over that range.
         let vr = unsafe { _mm512_loadu_ps(r_sq_ptr.add(elem_off)) };
 
         let dx = _mm512_sub_ps(vx, cx);
@@ -100,8 +111,6 @@ unsafe fn spatial_radius_cull_avx512(
         let mask = m_rad & m_cnt;
 
         if mask != 0 {
-            // SAFETY: caller guarantees `out_indices` and `out_dist_sq` have capacity for all passing entities,
-            // and `avx512f` is enabled on this function.
             unsafe {
                 _mm512_mask_compressstoreu_epi32(
                     out_indices.add(out_pos as usize).cast(),
@@ -165,13 +174,9 @@ unsafe fn spatial_radius_cull_avx2(
 
     let mut rem = end_chunk - start_chunk;
     while rem != 0 {
-        // SAFETY: `elem_off + 8 <= end_chunk * 8`; title guarantees `xs` is readable over that range.
         let vx = unsafe { _mm256_loadu_ps(xs.add(elem_off)) };
-        // SAFETY: `elem_off + 8 <= end_chunk * 8`; title guarantees `ys` is readable over that range.
         let vy = unsafe { _mm256_loadu_ps(ys.add(elem_off)) };
-        // SAFETY: `elem_off + 8 <= end_chunk * 8`; title guarantees `zs` is readable over that range.
         let vz = unsafe { _mm256_loadu_ps(zs.add(elem_off)) };
-        // SAFETY: `elem_off + 8 <= end_chunk * 8`; title guarantees `r_sq_ptr` is readable over that range.
         let vr = unsafe { _mm256_loadu_ps(r_sq_ptr.add(elem_off)) };
 
         let dx = _mm256_sub_ps(vx, cx);
@@ -186,13 +191,11 @@ unsafe fn spatial_radius_cull_avx2(
 
         if mask != 0 {
             let mut d2_arr = [0.0f32; 8];
-            // SAFETY: `d2_arr` holds 8 `f32`s (32 bytes) and `avx2` is enabled on this function.
             unsafe { _mm256_storeu_ps(d2_arr.as_mut_ptr(), d2) };
             let base_idx = elem_off as u32;
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                // SAFETY: `lane < 8` (8-bit mask), and caller guarantees output buffers have capacity at `out_pos`.
                 unsafe {
                     *out_indices.add(out_pos as usize) = base_idx.wrapping_add(lane as u32);
                     *out_dist_sq.add(out_pos as usize) = *d2_arr.get_unchecked(lane);
@@ -224,7 +227,6 @@ unsafe fn spatial_radius_cull_scalar(
         if grid.count <= idx as i32 {
             continue;
         }
-        // SAFETY: `idx < grid.count` and `< end_chunk * 8`; caller guarantees SoA inputs and output buffers are valid.
         unsafe {
             let dx = *grid.xs.add(idx) - center[0];
             let dy = *grid.ys.add(idx) - center[1];
@@ -288,42 +290,155 @@ pub extern "win64" fn recomp_spatial_radius_cull(
     }
 }
 
-#[cfg(windows)]
-pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
-    let target = FunctionTarget {
-        name: "vic_SpatialRadiusCullAvx2",
-        offset: SPATIAL_RADIUS_CULL_RVA,
-        prologue: SPATIAL_RADIUS_CULL_PROLOGUE,
-        replacement: recomp_spatial_radius_cull as *const () as usize,
-    };
-    // SAFETY: delegated to caller.
-    match unsafe { super::install_detour(base, size, pool, &target) } {
-        RecompStatus::Done => {
-            tracing::info!(
-                func = target.name,
-                offset = format_args!("{:#x}", target.offset),
-                "surgical recomp [spatial]: replaced"
-            );
-            1
+type SpatialGridCheckFn = unsafe extern "win64" fn(*const u8, u32) -> u8;
+
+/// Fast 64-bit `trailing_zeros()` bitset scan used by `CULL_AdvanceSpatialGridIterator`
+/// for the inline occupancy bitset path (`vtable[+0xf0]` is `0x145eafc40` or `0x1423c73d0`).
+#[inline]
+unsafe fn advance_bitset_scan(bitset: *const u8, mut idx: u32, limit: u32) -> Option<u32> {
+    while idx < limit {
+        let masked = idx & 0x3f_ffff;
+        if masked == 0x3f_ffff {
+            idx = idx.wrapping_add(1);
+            continue;
         }
-        RecompStatus::Differs => {
-            tracing::warn!(
-                func = target.name,
-                offset = format_args!("{:#x}", target.offset),
-                "surgical recomp [spatial]: prologue differs, skipped"
-            );
-            0
+        // Scan up to the end of this 4M-element chunk or `limit`, whichever comes first.
+        let chunk_rem = 0x3f_ffff - masked;
+        let run_end = idx.saturating_add(chunk_rem).min(limit);
+        let max_masked_exclusive = (run_end - idx) + masked;
+        let last_valid_byte = ((max_masked_exclusive - 1) >> 3) as usize;
+
+        let mut cur_bit = masked as usize;
+        let end_bit = max_masked_exclusive as usize;
+        while cur_bit < end_bit {
+            let byte_idx = cur_bit >> 3;
+            let bit_in_byte = cur_bit & 7;
+            // Read 8 bytes via `u64` whenever 8 full bytes lie within `[0..=last_valid_byte]`.
+            if byte_idx + 7 <= last_valid_byte {
+                // SAFETY: `byte_idx + 7 <= last_valid_byte` guarantees all 8 bytes are in bounds.
+                let word = unsafe { (bitset.add(byte_idx) as *const u64).read_unaligned() } >> bit_in_byte;
+                if word != 0 {
+                    let found_bit = cur_bit + word.trailing_zeros() as usize;
+                    if found_bit < end_bit {
+                        return Some(idx + (found_bit as u32 - masked));
+                    }
+                    return None;
+                }
+                cur_bit += 64 - bit_in_byte;
+            } else {
+                // SAFETY: `byte_idx <= last_valid_byte`.
+                let b = unsafe { bitset.add(byte_idx).read() } >> bit_in_byte;
+                if b != 0 {
+                    let found_bit = cur_bit + b.trailing_zeros() as usize;
+                    if found_bit < end_bit {
+                        return Some(idx + (found_bit as u32 - masked));
+                    }
+                    return None;
+                }
+                cur_bit += 8 - bit_in_byte;
+            }
         }
-        RecompStatus::Failed(why) => {
-            tracing::warn!(
-                func = target.name,
-                offset = format_args!("{:#x}", target.offset),
-                why,
-                "surgical recomp [spatial]: install failed"
-            );
-            0
+        idx = run_end;
+    }
+    None
+}
+
+/// Replacement for `CULL_AdvanceSpatialGridIterator` (`+0x4eaa760`, 68 xrefs):
+/// replaces bit-by-bit occupancy scanning with 64-bit `TZCNT` word scanning.
+pub extern "win64" fn recomp_advance_spatial_grid_iter(iter: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    let fast_a = base + BITSET_VTABLE_FN_A_RVA;
+    let fast_b = base + BITSET_VTABLE_FN_B_RVA;
+    // SAFETY: verified instruction-by-instruction against `+0x4eaa760`.
+    unsafe {
+        let grid = (iter as *const *const u8).read();
+        let limit = (grid.add(0x10) as *const u32).read();
+        let next_idx = (iter.add(0x08) as *const u32).read().wrapping_add(1);
+        if next_idx >= limit {
+            (iter as *mut u64).write(0);
+            (iter.add(0x08) as *mut u64).write(0xffff_ffffu64);
+            return;
+        }
+        let vtable = (grid as *const *const usize).read();
+        let check_fn_addr = vtable.add(0xf0 / 8).read();
+        if check_fn_addr == fast_a || check_fn_addr == fast_b {
+            let bitset = (grid.add(0x60) as *const *const u8).read();
+            if let Some(found) = advance_bitset_scan(bitset, next_idx, limit) {
+                (iter.add(0x08) as *mut u32).write(found);
+            } else {
+                (iter as *mut u64).write(0);
+                (iter.add(0x08) as *mut u64).write(0xffff_ffffu64);
+            }
+            return;
+        }
+
+        let check_fn: SpatialGridCheckFn = std::mem::transmute(check_fn_addr);
+        let mut idx = next_idx;
+        loop {
+            (iter.add(0x08) as *mut u32).write(idx);
+            let cur_grid = (iter as *const *const u8).read();
+            let cur_limit = (cur_grid.add(0x10) as *const u32).read();
+            if idx >= cur_limit {
+                (iter as *mut u64).write(0);
+                (iter.add(0x08) as *mut u64).write(0xffff_ffffu64);
+                return;
+            }
+            let handle = (((cur_grid.add(0x0c) as *const u32).read() & 0x3f) << 22) | (idx & 0x3f_ffff);
+            if check_fn(cur_grid, handle) != 0 {
+                return;
+            }
+            idx = (iter.add(0x08) as *const u32).read().wrapping_add(1);
         }
     }
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
+    IMAGE_BASE.store(base, Relaxed);
+    let targets = [
+        FunctionTarget {
+            name: "vic_SpatialRadiusCullAvx2",
+            offset: SPATIAL_RADIUS_CULL_RVA,
+            prologue: SPATIAL_RADIUS_CULL_PROLOGUE,
+            replacement: recomp_spatial_radius_cull as *const () as usize,
+        },
+        FunctionTarget {
+            name: "CULL_AdvanceSpatialGridIterator",
+            offset: ADVANCE_SPATIAL_GRID_ITER_RVA,
+            prologue: ADVANCE_SPATIAL_GRID_ITER_PROLOGUE,
+            replacement: recomp_advance_spatial_grid_iter as *const () as usize,
+        },
+    ];
+    let mut replaced = 0usize;
+    for target in &targets {
+        // SAFETY: delegated to caller.
+        match unsafe { super::install_detour(base, size, pool, target) } {
+            RecompStatus::Done => {
+                replaced += 1;
+                tracing::info!(
+                    func = target.name,
+                    offset = format_args!("{:#x}", target.offset),
+                    "surgical recomp [spatial]: replaced"
+                );
+            }
+            RecompStatus::Differs => {
+                tracing::warn!(
+                    func = target.name,
+                    offset = format_args!("{:#x}", target.offset),
+                    "surgical recomp [spatial]: prologue differs, skipped"
+                );
+            }
+            RecompStatus::Failed(why) => {
+                tracing::warn!(
+                    func = target.name,
+                    offset = format_args!("{:#x}", target.offset),
+                    why,
+                    "surgical recomp [spatial]: install failed"
+                );
+            }
+        }
+    }
+    replaced
 }
 
 #[cfg(test)]
@@ -382,7 +497,6 @@ mod tests {
             let ref_end = if start_chunk >= end_chunk {
                 base_dst
             } else {
-                // SAFETY: `grid` SoA arrays have `cap` (40) elements (`end_chunk <= 5`) and `ref_idx`/`ref_d2` have `cap + 16` capacity.
                 unsafe {
                     spatial_radius_cull_scalar(
                         ref_idx.as_mut_ptr(),
@@ -431,7 +545,6 @@ mod tests {
             {
                 let mut avx2_idx = vec![0xdead_beefu32; cap + 16];
                 let mut avx2_d2 = vec![-1.0f32; cap + 16];
-                // SAFETY: `avx2` and `fma` were just detected, `grid` covers `end_chunk * 8` floats, and output buffers have `cap + 16` slots.
                 let avx2_end = unsafe {
                     spatial_radius_cull_avx2(
                         avx2_idx.as_mut_ptr(),
@@ -450,5 +563,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn advance_bitset_scan_matches_bit_by_bit_across_word_and_tail_boundaries() {
+        let mut bits = vec![0u8; 32]; // 256 bits
+        let set_positions = [0u32, 1, 7, 8, 63, 64, 65, 130, 199, 250, 255];
+        for &p in &set_positions {
+            bits[(p >> 3) as usize] |= 1u8 << (p & 7);
+        }
+        let mut got = Vec::new();
+        let mut cur = 0u32;
+        while let Some(next) = unsafe { advance_bitset_scan(bits.as_ptr(), cur, 256) } {
+            got.push(next);
+            cur = next + 1;
+        }
+        assert_eq!(got, set_positions);
+
+        // Truncated limit excludes bits >= limit.
+        assert_eq!(unsafe { advance_bitset_scan(bits.as_ptr(), 131, 200) }, Some(199));
+        assert_eq!(unsafe { advance_bitset_scan(bits.as_ptr(), 200, 250) }, None);
     }
 }

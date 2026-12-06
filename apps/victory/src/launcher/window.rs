@@ -231,6 +231,7 @@ enum What {
     SkipIntro,
     Prepare,
     Prompts,
+    PhoneYoutube,
     Shaders,
     Warm,
     WarmAll,
@@ -287,7 +288,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 58] = [
+const WIDGETS: &[Widget] = &[
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -344,7 +345,8 @@ const WIDGETS: [Widget; 58] = [
     button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [1004, 116, 112, 38], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
     Widget { what: What::SkipIntro, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Skip starting intro", help: "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally.", at: [260, 166, 418, 44] },
     Widget { what: What::Prepare, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Auto-warm before playing", help: "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date.", at: [698, 166, 418, 44] },
-    Widget { what: What::Prompts, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Dropdown, label: "Button prompts", help: "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (VICTORY_PROMPTS).", at: [260, 218, 856, 46] },
+    Widget { what: What::Prompts, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Dropdown, label: "Button prompts", help: "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (VICTORY_PROMPTS).", at: [260, 218, 418, 46] },
+    Widget { what: What::PhoneYoutube, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Phone web apps", help: "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default.", at: [698, 218, 418, 46] },
     button(What::Shaders, Scope::Settings(SettingsSub::Game), "TRANSLATE SHADERS", [260, 452, 274, 40], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
     button(What::Warm, Scope::Settings(SettingsSub::Game), "WARM USED", [551, 452, 274, 40], "Compiles pipelines you have met so far so gameplay does not stutter next time."),
     button(What::WarmAll, Scope::Settings(SettingsSub::Game), "WARM ALL", [842, 452, 274, 40], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
@@ -759,6 +761,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::GpuOpt => &mut c.gpu_opt,
         What::Prepare => &mut c.prepare,
         What::SkipIntro => &mut c.skip_intro,
+        What::PhoneYoutube => &mut c.phone_youtube,
         _ => return None,
     })
 }
@@ -823,8 +826,19 @@ fn cache_summary(health: CacheHealth) -> (String, u32) {
         CacheHealth::Warm(c) => {
             if c.used_total > 0 {
                 (format!("Warm \u{00b7} {} pipelines", fmt_num(c.used_total)), GOOD)
-            } else {
+            } else if c.known_total > 0 && c.known_missing * 10 < c.known_total {
+                // Warm All has made (nearly) every known pipeline, though none
+                // is recorded as used yet: nothing left to hitch on.
                 (format!("Shaders ready ({})", fmt_num(c.shaders_count)), GOOD)
+            } else {
+                // Shaders are translated but no pipeline has been recorded yet
+                // (first run of this profile/build): the first session builds
+                // its pipelines while playing, so new places hitch until the
+                // next start warms them. Said here so it is not taken for a bug.
+                (
+                    "Shaders ready \u{00b7} first run records pipelines".into(),
+                    AMBER,
+                )
             }
         }
     }
@@ -1491,6 +1505,7 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::PcQuality => "Tuned PC High quality tiers, small-object cull 1.35, and 0.85 LOD scale.",
         What::SkipIntro => "Skips only the 4K startup intro movie.",
         What::Prepare => "Translates shaders & warms pipelines before launch.",
+        What::PhoneYoutube => "Adds live WebView2 YouTube & DuckDuckGo apps to the in-game 3D phone.",
         _ => return None,
     })
 }
@@ -2597,6 +2612,21 @@ fn open_folder_in_explorer(window: HWND, dir: &Path, label: &str) {
     }
 }
 
+/// "The game has ended." with the last run's fps summary read back from its
+/// play log, when "Write a log" was on and the log has windows of play.
+fn ended_with_summary() -> String {
+    let summary = home()
+        .ok()
+        .and_then(|h| super::last_run::newest_play_log(&h.join("logs")))
+        .and_then(|log| super::last_run::summarize_file(&log))
+        // Fewer windows (about a minute of play) are too little to judge by.
+        .filter(|s| s.windows >= 12);
+    match summary {
+        Some(s) => format!("The game has ended. {}", s.line()),
+        None => "The game has ended.".to_owned(),
+    }
+}
+
 fn open_logs_folder(window: HWND) {
     let logs = match home() {
         Result::Ok(h) => h.join("logs"),
@@ -3121,16 +3151,17 @@ fn act(window: HWND, what: What) {
         }
         What::Defaults => {
             let cur = chosen(window);
-            let (vendor, vram_mb) = with(|s| s.gpu.as_ref().map(|g| (g.vendor, g.vram_mb))).flatten().map_or((None, 0), |(v, m)| (Some(v), m));
-            let mut next = Choices {
-                exe: cur.exe,
-                adapter: cur.adapter,
-                save_profile: cur.save_profile,
-                prompts: cur.prompts,
-                ..Choices::default_for(vendor)
-            };
-            next.apply_vram_defaults(vram_mb);
-            show(window, next);
+            let vendor = with(|s| s.gpu.as_ref().map(|g| g.vendor)).flatten();
+            show(
+                window,
+                Choices {
+                    exe: cur.exe,
+                    adapter: cur.adapter,
+                    save_profile: cur.save_profile,
+                    prompts: cur.prompts,
+                    ..Choices::default_for(vendor)
+                },
+            );
             refresh_cache(window);
             return;
         }
@@ -3589,7 +3620,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 SetForegroundWindow(window);
             }
             match code {
-                0 => status(window, if play { "The game has ended." } else { "Done." }),
+                0 if play => status(window, &ended_with_summary()),
+                0 => status(window, "Done."),
                 CANCELLED_CODE => status(window, "Cancelled."),
                 u32::MAX => status(window, "Not started."),
                 _ => status(window, &format!("Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log.")),
@@ -3696,14 +3728,31 @@ pub(super) fn run() -> Result<()> {
         title_data_dir,
         profiles,
     });
-    let class = wide("ReVIctoryLauncher");
+    let class = wide(super::LAUNCHER_CLASS);
     // SAFETY: a window class and frameless launcher window; messages are handled on this thread.
     unsafe {
         let instance = GetModuleHandleW(null());
+        let icon_big = LoadImageW(
+            instance,
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR,
+        );
+        let icon_small = LoadImageW(
+            instance,
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        );
         let description = WNDCLASSW {
             style: CS_DBLCLKS | CS_DROPSHADOW,
             lpfnWndProc: Some(procedure),
             hInstance: instance,
+            hIcon: icon_big,
             lpszClassName: class.as_ptr(),
             ..Default::default()
         };
@@ -3715,6 +3764,12 @@ pub(super) fn run() -> Result<()> {
         let name = wide("FrameHarbor");
         let window = CreateWindowExW(0, class.as_ptr(), name.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), instance, null());
         anyhow::ensure!(!window.is_null(), "the launcher's window could not be made");
+        if !icon_big.is_null() {
+            SendMessageW(window, WM_SETICON, ICON_BIG as WPARAM, icon_big as LPARAM);
+        }
+        if !icon_small.is_null() {
+            SendMessageW(window, WM_SETICON, ICON_SMALL as WPARAM, icon_small as LPARAM);
+        }
         let corner_round = 3i32; // DWMWCP_ROUNDSMALL (crisp sharp corners)
         let border = colour(0x292d36);
         DwmSetWindowAttribute(window, 33, (&raw const corner_round).cast(), 4);
@@ -3879,6 +3934,42 @@ mod tests {
         // Ultra Performance tier renders at 1/3 scale.
         assert_eq!(upscaler_render_size(4, (3840, 2160)), Some((1280, 720)));
         assert_eq!(upscaler_render_size(4, (5120, 2160)), Some((1706, 720)));
+    }
+
+    #[test]
+    fn cache_summary_warns_when_no_pipeline_is_recorded() {
+        let first_run = CacheHealth::Warm(crate::launcher::CacheCounts {
+            shaders_fresh: true,
+            shaders_any: true,
+            shaders_count: 25_985,
+            used_total: 0,
+            used_missing: 0,
+            known_total: 83_702,
+            known_missing: 80_874,
+        });
+        let (msg, col) = cache_summary(first_run);
+        assert!(msg.contains("first run records pipelines"), "{msg}");
+        assert_eq!(col, AMBER);
+        let warmed_all = CacheHealth::Warm(crate::launcher::CacheCounts {
+            shaders_fresh: true,
+            shaders_any: true,
+            shaders_count: 25_985,
+            used_total: 0,
+            used_missing: 0,
+            known_total: 84_000,
+            known_missing: 0,
+        });
+        assert_eq!(cache_summary(warmed_all).1, GOOD);
+        let warm = CacheHealth::Warm(crate::launcher::CacheCounts {
+            shaders_fresh: true,
+            shaders_any: true,
+            shaders_count: 25_985,
+            used_total: 2_100,
+            used_missing: 0,
+            known_total: 84_000,
+            known_missing: 81_900,
+        });
+        assert_eq!(cache_summary(warm).1, GOOD);
     }
 
     #[test]

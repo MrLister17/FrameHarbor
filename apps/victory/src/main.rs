@@ -4,6 +4,8 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod discord;
 mod inspect;
 #[cfg(windows)]
 mod launcher;
@@ -11,10 +13,14 @@ mod launcher;
 mod replay;
 mod rpf_scan;
 #[cfg(windows)]
+mod phone_yt;
+#[cfg(windows)]
 mod prompts;
 mod run;
 mod shader;
 mod translate;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod uma_hooks;
 #[cfg(windows)]
 mod warm;
 

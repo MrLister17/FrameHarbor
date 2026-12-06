@@ -994,6 +994,17 @@ fn in_host_written(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// Maximum number of `HERO LEAD` placed-in-host-written warnings emitted per run.
+const HERO_LEAD_CAP: u64 = 200;
+
+static HERO_LEADS_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOST_WRITTEN_AT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn hero_leads_open() -> bool {
+    HERO_LEADS_SAID.load(std::sync::atomic::Ordering::Relaxed) < HERO_LEAD_CAP
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
@@ -1002,15 +1013,17 @@ pub(crate) fn host_written(resource: This) {
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    // Stop feeding this diagnostic map once the warning cap is reached.
+    if new && hero_leads_open() && let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            if hero_leads_open() {
+                map.insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+                HOST_WRITTEN_AT_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 }
@@ -1028,6 +1041,9 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// card in the other texture, where no shader that reads this view finds
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+    if !hero_leads_open() || !HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
@@ -1036,8 +1052,8 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             .map(|(at, d)| (*at, *d))
     };
     if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+        let prev = HERO_LEADS_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if prev < HERO_LEAD_CAP {
             tracing::warn!(
                 view_address = format_args!("{address:#x}"),
                 view_offset = address - at,
@@ -1053,6 +1069,11 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
                 copied_format = format,
                 "HERO LEAD: a placed texture view lies in the memory of a texture the host copied into: it is filled from title memory, which the copy never reached"
             );
+        }
+        if prev + 1 >= HERO_LEAD_CAP {
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.clear();
+            HOST_WRITTEN_AT_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1087,7 +1108,13 @@ pub(crate) fn forget(resource: usize) {
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, d| d.5 != resource);
+        if map.is_empty() {
+            HOST_WRITTEN_AT_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -1167,10 +1194,11 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
             *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
         }
     };
-    let (blocks, rest) = bytes.as_chunks::<64>();
-    for block in blocks {
-        step(block);
+    let mut blocks = bytes.chunks_exact(64);
+    for block in &mut blocks {
+        step(block.try_into().unwrap_or(&[0; 64]));
     }
+    let rest = blocks.remainder();
     let mut last = [0u8; 64];
     last[..rest.len()].copy_from_slice(rest);
     step(&last);
@@ -1352,7 +1380,12 @@ impl GpuWritten {
     /// The list that recorded copies or resolves into `written`
     /// ([`GpuWritten::record`]) is submitted.
     pub(crate) fn submit(&self, written: u64) {
-        self.submitted.fetch_or(written, std::sync::atomic::Ordering::Relaxed);
+        self.submitted.fetch_or(written, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether any subresource has been written by a submitted GPU copy/resolve.
+    pub(crate) fn any_submitted(&self) -> bool {
+        self.submitted.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 
     /// Of the `count` subresources from `first` on, those that copies and
@@ -1484,6 +1517,7 @@ impl PreludeUpload {
                 self.staging.detiled.load(Relaxed),
                 self.staging.memory as u64,
             );
+            self.copy.mark_uploaded();
             self.staging.waiting.store(
                 if waiting { crate::host::moment().max(1) } else { 0 },
                 Relaxed,
@@ -1659,7 +1693,8 @@ fn prefill_levels(
         // SAFETY: an open list; both locations name live resources.
         unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    copy.prefilled.store(levels, Relaxed);
+    copy.prefilled.store(levels, std::sync::atomic::Ordering::Release);
+    copy.mark_uploaded();
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }
@@ -2011,9 +2046,11 @@ impl Staging {
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
+            let mut raced = false;
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 if raced_coming(last) {
+                    raced = true;
                     return;
                 }
                 // A host copy of the later levels alone may be replaced by
@@ -2029,6 +2066,9 @@ impl Staging {
                 last.hash = Some(digest(read));
                 self.detile(read);
             });
+            if raced {
+                return 0;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -2098,20 +2138,19 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            if last.partial.is_some_and(|at| frame < at + 4) {
                 return 0;
             }
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            let mut raced = false;
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 if raced_coming(last) {
                     last.partial = None;
+                    raced = true;
                     return false;
                 }
                 let hash = digest(read);
@@ -2123,8 +2162,10 @@ impl Staging {
                     // hash so a later fully mapped zero image can upload.
                     if last.hash.is_none() {
                         last.asked = 0;
+                        last.partial = None;
                         crate::descriptor::host::read_short(self.memory as u64);
                     }
+                    raced = true;
                     return false;
                 }
                 self.detile(read);
@@ -2132,6 +2173,9 @@ impl Staging {
                 self.read_at.store(0, std::sync::atomic::Ordering::Relaxed);
                 true
             });
+            if raced {
+                return 0;
+            }
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -2195,6 +2239,7 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as usize;
         let end = start.saturating_add(size);
+        let mut raced = false;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
@@ -2203,7 +2248,8 @@ impl Staging {
                 crate::soft::COMING_READ[1].fetch_add(1, Relaxed);
                 last.asked = 0;
                 crate::descriptor::host::read_short(start as u64);
-                return true;
+                raced = true;
+                return false;
             }
             let hash = digest(read);
             if last.hash != Some(hash) {
@@ -2213,7 +2259,9 @@ impl Staging {
             }
             true
         });
-        if read {
+        if raced {
+            0
+        } else if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && fill_unlocked() {
@@ -2221,6 +2269,7 @@ impl Staging {
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
+            crate::descriptor::host::read_short(start as u64);
             0
         }
     }
@@ -2254,6 +2303,14 @@ impl Staging {
                 raced = true;
                 return 0;
             }
+            let target = there.max(self.expected.load(Relaxed));
+            if got < target {
+                // Transient remap tore unmapped 64 KiB holes into the read:
+                // refuse to detile and publish zero-filled macro-tile holes
+                // (which otherwise appear as 1-frame mosaic flashes) and retry.
+                raced = true;
+                return 0;
+            }
             if got != 0 {
                 last.hash = Some(digest(read));
                 self.detile(read);
@@ -2262,6 +2319,7 @@ impl Staging {
             got
         });
         if raced {
+            UNLOCKED[3].fetch_add(1, Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start);
             return 0;
@@ -2336,6 +2394,7 @@ impl Staging {
             );
         }
         self.detile_levels(tiled, held, 0..kept);
+        crate::descriptor::host::read_all(self.memory as u64);
         use std::sync::atomic::Ordering::Release;
         self.dirty.store(true, Release);
         self.staged.store(true, Release);
@@ -2413,14 +2472,28 @@ impl Staging {
     /// level again, and its host copy is not taken to hold what title memory
     /// holds until an upload after that.
     fn fill_kept(&self, copy: &crate::resource::HostTexture, from: u32, prefix: usize) {
+        let start = self.memory as usize;
+        let end = start.saturating_add(prefix);
+        let coming_before = crate::soft::coming_seq();
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut raced = false;
         with_read(prefix, |read| {
             crate::host::read_there(self.memory, read);
+            if crate::soft::coming_waits()
+                && (crate::soft::coming(start, end) || crate::soft::coming_since(start, end, coming_before))
+            {
+                crate::soft::COMING_READ[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::descriptor::host::read_short(start as u64);
+                raced = true;
+                return;
+            }
             self.detile_levels(read, u32::MAX, from..u32::MAX);
         });
         *last = Last::default();
         drop(last);
-        *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if !raced {
+            *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 }
 
@@ -3521,5 +3594,27 @@ mod gpu_written_tests {
         assert_eq!(long.recorded.load(Relaxed), 0);
         assert_eq!(long.whole_from.load(Relaxed), 9);
         assert_eq!(long.submitted_of(0, 72), 0);
+    }
+
+    #[test]
+    fn hero_lead_map_clears_and_stops_growing_after_cap() {
+        use super::{
+            HERO_LEAD_CAP, HERO_LEADS_SAID, HOST_WRITTEN_AT, HOST_WRITTEN_AT_NONEMPTY, hero_leads_open,
+            placed_in_host_written,
+        };
+        use std::sync::atomic::Ordering;
+        let prev_said = HERO_LEADS_SAID.swap(HERO_LEAD_CAP - 1, Ordering::SeqCst);
+        {
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(0x1000_0000, (0x1000, 64, 64, 1, 28, 0xdeadbeef));
+            HOST_WRITTEN_AT_NONEMPTY.store(true, Ordering::Release);
+        }
+        // Trigger the 200th warning: should clear `HOST_WRITTEN_AT` and close the gate.
+        placed_in_host_written(0x1000_0100, &[0u32; 14]);
+        assert!(!hero_leads_open());
+        assert!(!HOST_WRITTEN_AT_NONEMPTY.load(Ordering::Acquire));
+        assert!(HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        // Restore prior counter state for any parallel tests.
+        HERO_LEADS_SAID.store(prev_said, Ordering::SeqCst);
     }
 }

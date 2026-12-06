@@ -179,6 +179,12 @@ pub(crate) static REFLECT_LEVEL: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN
 /// on by default at 1; `0` or `off`: off; shares limit/floor/sky-lit test with
 /// opaque).
 pub(crate) static REFLECT_GLASS: LiveF32 = LiveF32::new("VICTORY_REFLECT_GLASS", glass_reflect_at_start);
+/// Live diagnostic overlay for glass reflections (`VICTORY_GLASS_DEBUG`, 0=off,
+/// 1=solid magenta after TemporalResolveAlpha, 2=t58 mask green/red, 3=solid
+/// cyan after UpscaleAlpha).
+pub(crate) static GLASS_DEBUG: LiveF32 = LiveF32::new("VICTORY_GLASS_DEBUG", || {
+    env_f32("VICTORY_GLASS_DEBUG").filter(|v| (0.0..=3.0).contains(v)).unwrap_or(0.0)
+});
 /// The water reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_WATER`,
 /// on by default at 1; `0` or `off`: off; shares limit/floor/sky-lit test with
 /// opaque).
@@ -219,6 +225,15 @@ pub(crate) static REFLECT_LEAST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN
 pub(crate) static REFLECT_SKYLIT: LiveBool = LiveBool::new("VICTORY_REFLECT_SKYLIT", || {
     std::env::var("VICTORY_REFLECT_SKYLIT").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
 });
+/// Indoor air and glass froxels over windows and open doors seen from inside
+/// (`crate::ambient`, `VICTORY_AMBIENT_WINDOW_AIR`; on by default, `0` or `off`
+/// disables). With the camera indoors, the room's air in front of a window kept
+/// the window's unshadowed light: a blinding white haze over windows seen from
+/// inside.
+pub(crate) static AMBIENT_WINDOW_AIR: LiveBool = LiveBool::new("VICTORY_AMBIENT_WINDOW_AIR", || {
+    std::env::var("VICTORY_AMBIENT_WINDOW_AIR").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
+});
+
 /// Reflections and alpha froxels evaluate the outdoors/sky-lit gate per place
 /// from the smoothed local title diffuse light (`crate::ambient`,
 /// `VICTORY_AMBIENT_LOCAL_GATE`; on, `0` or `off`: whole-view median as before).
@@ -572,18 +587,18 @@ pub(crate) fn set_hud_corner(corner: HudCorner) {
     }
 }
 
-/// The startup card (`VICTORY_STARTUP_CARD` if set; else what the menu
-/// saved last; off by default: the user found it in the way). Saved when
-/// changed in the menu.
-pub(crate) static STARTUP_CARD: LiveBool = LiveBool::new("VICTORY_STARTUP_CARD", || {
-    match std::env::var_os("VICTORY_STARTUP_CARD") {
+/// The cursor is hidden inside the window, except while the menu has the
+/// mouse (`VICTORY_HIDE_CURSOR` if set; else what the menu saved last; off
+/// by default). Saved when changed in the menu.
+pub(crate) static HIDE_CURSOR: LiveBool = LiveBool::new("VICTORY_HIDE_CURSOR", || {
+    match std::env::var_os("VICTORY_HIDE_CURSOR") {
         Some(v) => v != "0",
-        None => crate::overlay::saved("startup_card").is_some_and(|v| v == "1"),
+        None => crate::overlay::saved("hide_cursor").is_some_and(|v| v == "1"),
     }
 });
 
-fn startup_card_changed() {
-    crate::overlay::save("startup_card", if STARTUP_CARD.get() { "1" } else { "0" });
+fn hide_cursor_changed() {
+    crate::overlay::save("hide_cursor", if HIDE_CURSOR.get() { "1" } else { "0" });
 }
 
 /// FSR frame generation (`crate::framegen`): `VICTORY_FSR_FRAMEGEN` if set;
@@ -606,6 +621,177 @@ pub(crate) static CHEATS: LiveBool = LiveBool::new("VICTORY_CHEATS", || match st
 
 fn cheats_changed() {
     crate::overlay::save("cheats", if CHEATS.get() { "1" } else { "0" });
+}
+
+/// Allow in-game movement/input while the F1 overlay menu is open
+/// (`VICTORY_MENU_PASSTHROUGH` if set; else saved `menu_passthrough`; off by default).
+pub(crate) static MENU_PASSTHROUGH: LiveBool =
+    LiveBool::new("VICTORY_MENU_PASSTHROUGH", || match std::env::var_os("VICTORY_MENU_PASSTHROUGH") {
+        Some(v) => v != "0" && v != "off",
+        None => crate::overlay::saved("menu_passthrough").is_some_and(|v| v == "1"),
+    });
+
+pub(crate) fn menu_passthrough_changed() {
+    crate::overlay::save("menu_passthrough", if MENU_PASSTHROUGH.get() { "1" } else { "0" });
+}
+
+/// F1 Menu layout mode (saved in `overlay.txt` as `menu_layout`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum MenuLayout {
+    /// Full-height docked side drawer on the left edge (default).
+    Left = 0,
+    /// Full-height docked side drawer on the right edge.
+    Right = 1,
+    /// Freely movable and resizable floating window.
+    Floating = 2,
+}
+
+impl MenuLayout {
+    pub(crate) const ALL: [MenuLayout; 3] = [MenuLayout::Left, MenuLayout::Right, MenuLayout::Floating];
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            MenuLayout::Left => "left",
+            MenuLayout::Right => "right",
+            MenuLayout::Floating => "floating",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            MenuLayout::Left => "Left Side Drawer",
+            MenuLayout::Right => "Right Side Drawer",
+            MenuLayout::Floating => "Floating Window",
+        }
+    }
+
+    pub(crate) fn short_label(self) -> &'static str {
+        match self {
+            MenuLayout::Left => "Dock: Left",
+            MenuLayout::Right => "Dock: Right",
+            MenuLayout::Floating => "Floating",
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            MenuLayout::Left => MenuLayout::Right,
+            MenuLayout::Right => MenuLayout::Floating,
+            MenuLayout::Floating => MenuLayout::Left,
+        }
+    }
+
+    fn from_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" | "drawer-left" => Some(MenuLayout::Left),
+            "right" | "drawer-right" => Some(MenuLayout::Right),
+            "floating" | "float" | "window" => Some(MenuLayout::Floating),
+            _ => None,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => MenuLayout::Right,
+            2 => MenuLayout::Floating,
+            _ => MenuLayout::Left,
+        }
+    }
+}
+
+static MENU_LAYOUT_STATE: AtomicU8 = AtomicU8::new(HUD_UNINIT);
+
+pub(crate) fn menu_layout() -> MenuLayout {
+    let cur = MENU_LAYOUT_STATE.load(Relaxed);
+    if cur != HUD_UNINIT {
+        return MenuLayout::from_u8(cur);
+    }
+    let init = std::env::var("VICTORY_MENU_LAYOUT")
+        .ok()
+        .and_then(|v| MenuLayout::from_key(&v))
+        .or_else(|| crate::overlay::saved("menu_layout").and_then(|v| MenuLayout::from_key(&v)))
+        .unwrap_or(MenuLayout::Left);
+    let _ = MENU_LAYOUT_STATE.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
+    MenuLayout::from_u8(MENU_LAYOUT_STATE.load(Relaxed))
+}
+
+pub(crate) fn set_menu_layout(layout: MenuLayout) {
+    if menu_layout() != layout {
+        MENU_LAYOUT_STATE.store(layout as u8, Relaxed);
+        crate::overlay::save("menu_layout", layout.key());
+        tracing::info!("menu: menu_layout = {}", layout.key());
+    }
+}
+
+/// F1 Menu background opacity (`VICTORY_MENU_OPACITY` or saved `menu_opacity`, default 0.96).
+pub(crate) static MENU_OPACITY: LiveF32 = LiveF32::new("VICTORY_MENU_OPACITY", || {
+    env_f32("VICTORY_MENU_OPACITY")
+        .or_else(|| crate::overlay::saved("menu_opacity")?.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .filter(|v| (0.50..=1.0).contains(v))
+        .unwrap_or(0.96)
+});
+
+pub(crate) fn menu_opacity_changed() {
+    crate::overlay::save("menu_opacity", &format!("{:.2}", MENU_OPACITY.get()));
+}
+
+/// F1 Menu logical width in points (`VICTORY_MENU_WIDTH` or saved `menu_width`, default 780).
+pub(crate) static MENU_WIDTH: LiveF32 = LiveF32::new("VICTORY_MENU_WIDTH", || {
+    env_f32("VICTORY_MENU_WIDTH")
+        .or_else(|| crate::overlay::saved("menu_width")?.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .filter(|v| (460.0..=1120.0).contains(v))
+        .unwrap_or(780.0)
+});
+
+pub(crate) fn menu_width_changed() {
+    crate::overlay::save("menu_width", &format!("{:.0}", MENU_WIDTH.get()));
+}
+
+/// F1 Floating Window logical height in points (`VICTORY_MENU_HEIGHT` or saved `menu_height`, default 680).
+pub(crate) static MENU_HEIGHT: LiveF32 = LiveF32::new("VICTORY_MENU_HEIGHT", || {
+    env_f32("VICTORY_MENU_HEIGHT")
+        .or_else(|| crate::overlay::saved("menu_height")?.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .filter(|v| (380.0..=1040.0).contains(v))
+        .unwrap_or(680.0)
+});
+
+pub(crate) fn menu_height_changed() {
+    crate::overlay::save("menu_height", &format!("{:.0}", MENU_HEIGHT.get()));
+}
+
+/// Floating F1 window normalized position (`0.0..=1.0` across available screen travel; default centered `0.5, 0.5`).
+pub(crate) static MENU_POS_X: LiveF32 = LiveF32::new("VICTORY_MENU_POS_X", || {
+    crate::overlay::saved("menu_pos_x")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(0.5)
+});
+
+pub(crate) static MENU_POS_Y: LiveF32 = LiveF32::new("VICTORY_MENU_POS_Y", || {
+    crate::overlay::saved("menu_pos_y")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(0.5)
+});
+
+pub(crate) fn save_menu_pos(nx: f32, ny: f32) {
+    let nx = nx.clamp(0.0, 1.0);
+    let ny = ny.clamp(0.0, 1.0);
+    MENU_POS_X.store(nx);
+    MENU_POS_Y.store(ny);
+    crate::overlay::save("menu_pos_x", &format!("{nx:.4}"));
+    crate::overlay::save("menu_pos_y", &format!("{ny:.4}"));
+}
+
+pub(crate) fn reset_menu_window() {
+    MENU_WIDTH.set(780.0);
+    menu_width_changed();
+    MENU_HEIGHT.set(680.0);
+    menu_height_changed();
+    MENU_OPACITY.set(0.96);
+    menu_opacity_changed();
+    save_menu_pos(0.5, 0.5);
 }
 
 fn postfx_env_or_saved(env_name: &str, saved_key: &str) -> bool {
@@ -694,7 +880,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 41] = [
+    static ENTRIES: &[Entry] = &[
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -774,6 +960,13 @@ pub(crate) fn entries() -> &'static [Entry] {
         },
         Entry {
             group: "Lighting",
+            label: "Glass stripe debug",
+            description: "Diagnostic overlay for glass stripes (0=off, 1=solid magenta after TemporalResolveAlpha, 2=t58 prepass mask green/red, 3=solid cyan after UpscaleAlpha). Works with RT on or off.",
+            kind: number(&GLASS_DEBUG, 0.0, 3.0, 0, ""),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
             label: "Water reflections",
             description: "Bounds sky reflections in covered water (under bridges, piers, indoor pools) using the same estimate and sky-lit test as opaque reflections. 0 keeps the title's.",
             kind: number(&REFLECT_WATER, 0.0, 3.0, 2, "×"),
@@ -833,6 +1026,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Reflections: sky-lit test",
             description: "A view keeps the title's sky in its reflections (as out of doors) only where the game's own diffuse light is the sky's. Off: a room whose lamps light the screen, or with a window, may count as out of doors, and smooth surfaces there (eyes, glossy floors) reflect the sky.",
             kind: Kind::Bool(&REFLECT_SKYLIT),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Window haze fix",
+            description: "Indoors, bounds the air and glass froxels in front of windows and open doors up to the window depth so windows seen from inside do not wear a blinding white haze. On by default (VICTORY_AMBIENT_WINDOW_AIR=0 disables).",
+            kind: Kind::Bool(&AMBIENT_WINDOW_AIR),
             apply: None,
         },
         Entry {
@@ -942,22 +1142,50 @@ pub(crate) fn entries() -> &'static [Entry] {
         },
         Entry {
             group: "Overlay",
-            label: "Startup card",
-            description: "Shows the small progress card in the top-right corner while shaders and pipelines load at launch. Remembered for future runs.",
-            kind: Kind::Bool(&STARTUP_CARD),
-            apply: Some(startup_card_changed),
+            label: "Menu opacity",
+            description: "Controls background opacity of the F1 menu drawer or floating window. Lower values let you see more of the live game behind the menu. Remembered for future runs.",
+            kind: number(&MENU_OPACITY, 0.50, 1.0, 2, ""),
+            apply: Some(menu_opacity_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Menu width",
+            description: "Adjusts the width of the F1 menu (also resizable by dragging its edge). Remembered for future runs.",
+            kind: number(&MENU_WIDTH, 460.0, 1120.0, 0, "px"),
+            apply: Some(menu_width_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Floating height",
+            description: "Adjusts the height of the F1 menu when using Floating Window mode (also resizable by dragging its bottom edge or corner). Remembered for future runs.",
+            kind: number(&MENU_HEIGHT, 380.0, 1040.0, 0, "px"),
+            apply: Some(menu_height_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Hide cursor",
+            description: "Hides the mouse cursor inside the game window. It still shows while the F1 drawer is open. Remembered for future runs.",
+            kind: Kind::Bool(&HIDE_CURSOR),
+            apply: Some(hide_cursor_changed),
         },
         Entry {
             group: "Overlay",
             label: "Cheats tab",
-            description: "Shows the Cheats tab in the F1 drawer (story mode: God Mode, heal, cash, wanted level, vehicle repair, weather, time, vehicle spawn). Off by default.",
+            description: "Shows the Cheats tab in the F1 drawer (story mode cheats, live FOV & Free-Cam). Off by default.",
             kind: Kind::Bool(&CHEATS),
             apply: Some(cheats_changed),
         },
         Entry {
             group: "Overlay",
+            label: "Move in-game with menu open",
+            description: "Lets controller and keyboard movement keep controlling the game while the F1 drawer is open (automatically pauses while typing in a search box). Remembered for future runs.",
+            kind: Kind::Bool(&MENU_PASSTHROUGH),
+            apply: Some(menu_passthrough_changed),
+        },
+        Entry {
+            group: "Overlay",
             label: "Developer Mode tab",
-            description: "Shows the Dev tab with full telemetry, translator & pipeline stats, diagnostic dumps, streaming switches, 17 internal lighting sliders, and VICTORY_* launch variables.",
+            description: "Shows the Dev and Tunables tabs with full telemetry, Live Tunable Manager, translator & pipeline stats, diagnostic dumps, streaming switches, 21 lighting stand-in tunables, and VICTORY_* launch variables.",
             kind: Kind::Bool(&DEV_MODE),
             apply: Some(dev_mode_changed),
         },
@@ -983,7 +1211,7 @@ pub(crate) fn entries() -> &'static [Entry] {
             apply: Some(dof_changed),
         },
     ];
-    &ENTRIES
+    ENTRIES
 }
 
 /// The `VICTORY_*` variables of the environment, which the menu shows as

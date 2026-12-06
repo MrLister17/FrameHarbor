@@ -275,7 +275,7 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
     $settings.VICTORY_PIPELINE_WAIT_MS = '5'; $settings.VICTORY_PIPELINE_BOOK = '1'
-    $settings.VICTORY_DSTORAGE_PRIORITY = 'below'; $settings.VICTORY_PICKED_WRITES = '2'
+    $settings.VICTORY_PICKED_WRITES = '2'
     $settings.VICTORY_PRECISE_BARRIERS = '1'
     $settings.VICTORY_TITLE_CBV_ALIGN = '256'; $settings.VICTORY_TITLE_RING_PAGES = '64'
     $settings.VICTORY_TITLE_PUMP_RETIRE = '1'
@@ -312,7 +312,6 @@ if ($GpuOpt) {
     $settings.VICTORY_SHADER_OPT = '255'; $settings.VICTORY_FAST_MATH = '1'
     $settings.VICTORY_NATIVE_FP16 = '1'; $settings.VICTORY_MESH_SPLIT = '0'
     $settings.VICTORY_JOIN_BORROW = '1'
-    $settings.VICTORY_POOL_BLOCK_MB = '16'; $settings.VICTORY_RIPE_BLOCKS = '4'
     $settings.VICTORY_RECOMP = '2'
     if (-not $RayTracing) { $settings.VICTORY_RT_PRESET = 'nort' }
 }
@@ -323,7 +322,7 @@ if ($Nvidia) {
     $settings.VICTORY_RELAY_COPY = '0'
     $settings.VICTORY_TITLE_CBV_ALIGN = 'all'; $settings.VICTORY_TITLE_RING_PAGES = '96'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
-    $settings.VICTORY_CARD_WINDOWS_MB = '0'
+    $settings.VICTORY_CARD_BUFFERS_MB = '1536'; $settings.VICTORY_CARD_WINDOWS_MB = '0'
     $settings.VICTORY_RIPE_BLOCKS = '0'; $settings.VICTORY_SYNC_FINE = '1'
     $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_NO_BACK_MIN_KB = '1024'
     $settings.VICTORY_NONCOHERENT_NO_BACK = '1'

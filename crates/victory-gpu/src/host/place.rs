@@ -552,6 +552,24 @@ impl HostList {
         } else {
             crate::shadow::peek(dst as u64, len as u64)
         };
+        // In place by `VICTORY_INPLACE=2`: a buffer the title copies into is
+        // let go there (`crate::inplace::copied_into` says why) and is a
+        // copy from here on, this copy's destination already. What other
+        // memory in place takes (renderer port 1's) is done at submission,
+        // as before.
+        let to = match to {
+            Some(placed) if placed.in_place() => match crate::inplace::copied_into(dst as u64, len as u64) {
+                true => crate::shadow::find(dst as u64, len as u64),
+                false => Some(placed),
+            },
+            None => {
+                // No copy yet (done at submission, as before): its buffer is
+                // not placed when a draw asks for it.
+                crate::inplace::copied_into(dst as u64, len as u64);
+                None
+            }
+            to => to,
+        };
         let Some(to) = to.filter(|s| !s.in_place()) else {
             return false;
         };
@@ -567,7 +585,8 @@ impl HostList {
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
-        // SAFETY: `self.list` is an open command list and `host` is a valid D3D12 host.
+        // SAFETY (both): an open list; live buffers (the list holds the
+        // copies and its scratch memory), ranges inside them.
         unsafe { copy_barrier(host, &self.list, true) };
         match (&own, &scratch) {
             (Some(from), _) => {
@@ -577,8 +596,6 @@ impl HostList {
                     let Some(between) = self.between(host, len as u64) else {
                         return false;
                     };
-                    // SAFETY: `self.list` is open; `between`, `from.buffer`, and `to.buffer` are
-                    // live buffers kept alive by the list, and the copy ranges are in bounds.
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.barriers(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -586,22 +603,15 @@ impl HostList {
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
-                    // SAFETY: `self.list` is open; `to.buffer` and `from.buffer` are distinct
-                    // live buffers kept alive by the list, and the copy ranges are in bounds.
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
-            (None, Some((from, offset, _))) => {
-                // SAFETY: `self.list` is open; `to.buffer` and scratch buffer `from` are live
-                // buffers kept alive by the list, and the copy ranges are in bounds.
-                unsafe {
-                    self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
-                }
-            }
+            (None, Some((from, offset, _))) => unsafe {
+                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+            },
             (None, None) => return false,
         }
-        // SAFETY: `self.list` is an open command list and `host` is a valid D3D12 host.
         unsafe { copy_barrier(host, &self.list, false) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);

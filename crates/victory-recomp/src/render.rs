@@ -362,29 +362,51 @@ type ReleaseSlotFn = unsafe extern "win64" fn(*mut u8, usize);
 const CLEAR_SLOTS_START: usize = 0xdb40;
 const CLEAR_SLOTS_END: usize = 0x12180;
 const CLEAR_SLOTS_COUNT: usize = (CLEAR_SLOTS_END - CLEAR_SLOTS_START) / 8; // 2,248 pointers
-const _: () = assert!(CLEAR_SLOTS_COUNT.is_multiple_of(4));
+const _: () = assert!(CLEAR_SLOTS_COUNT.is_multiple_of(8));
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn clear_slots_avx512(ctx: *mut u8, release: ReleaseSlotFn) {
+    use std::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_test_epi64_mask};
+
+    let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
+    let mut i = 0usize;
+    while i < CLEAR_SLOTS_COUNT {
+        let p = unsafe { base_ptr.add(i) };
+        let v = unsafe { _mm512_loadu_si512(p as *const __m512i) };
+        let mut mask = _mm512_test_epi64_mask(v, v);
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot_ptr = unsafe { p.add(k) };
+            let val = unsafe { slot_ptr.read() };
+            if val != 0 {
+                unsafe {
+                    release(ctx, val);
+                    slot_ptr.write(0);
+                }
+            }
+        }
+        i += 8;
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn clear_slots_avx2(ctx: *mut u8, release: ReleaseSlotFn) {
     use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_testz_si256};
 
-    // SAFETY: caller guarantees `ctx` covers `CLEAR_SLOTS_START..CLEAR_SLOTS_END`.
     let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
     let mut i = 0usize;
     while i < CLEAR_SLOTS_COUNT {
-        // SAFETY: `i < CLEAR_SLOTS_COUNT` and `CLEAR_SLOTS_COUNT` is a multiple of 4, so 4 slots are in bounds.
         let p = unsafe { base_ptr.add(i) };
-        // SAFETY: `p` points to 4 readable `usize` slots (32 bytes) and `avx2` is enabled on this function.
         let v = unsafe { _mm256_loadu_si256(p as *const __m256i) };
         if _mm256_testz_si256(v, v) == 0 {
             for k in 0..4 {
-                // SAFETY: `i + k < CLEAR_SLOTS_COUNT`, so `p.add(k)` is within the slot array.
                 let slot_ptr = unsafe { p.add(k) };
-                // SAFETY: `slot_ptr` is a valid, aligned `usize` slot in `ctx`.
                 let val = unsafe { slot_ptr.read() };
                 if val != 0 {
-                    // SAFETY: `release` is the title's valid slot-release callback and `slot_ptr` is writable.
                     unsafe {
                         release(ctx, val);
                         slot_ptr.write(0);
@@ -397,15 +419,11 @@ unsafe fn clear_slots_avx2(ctx: *mut u8, release: ReleaseSlotFn) {
 }
 
 unsafe fn clear_slots_scalar(ctx: *mut u8, release: ReleaseSlotFn) {
-    // SAFETY: caller guarantees `ctx` covers `CLEAR_SLOTS_START..CLEAR_SLOTS_END`.
     let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
     for i in 0..CLEAR_SLOTS_COUNT {
-        // SAFETY: `i < CLEAR_SLOTS_COUNT`, so `base_ptr.add(i)` is within the slot array.
         let slot_ptr = unsafe { base_ptr.add(i) };
-        // SAFETY: `slot_ptr` is a valid, aligned `usize` slot in `ctx`.
         let val = unsafe { slot_ptr.read() };
         if val != 0 {
-            // SAFETY: `release` is the title's valid slot-release callback and `slot_ptr` is writable.
             unsafe {
                 release(ctx, val);
                 slot_ptr.write(0);
@@ -422,9 +440,15 @@ pub extern "win64" fn recomp_clear_bound_descriptor_slots(ctx: *mut u8) {
         pre(ctx);
         let release: ReleaseSlotFn = std::mem::transmute(base + RELEASE_BOUND_SLOT_RVA);
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            clear_slots_avx2(ctx, release);
-            return;
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                clear_slots_avx512(ctx, release);
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                clear_slots_avx2(ctx, release);
+                return;
+            }
         }
         clear_slots_scalar(ctx, release);
     }
@@ -684,13 +708,11 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
 
 pub extern "win64" fn recomp_bind_gfx_descriptor_tables(ctx: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours run and the title passes a valid render context.
     unsafe { bind_descriptor_tables_impl::<false>(ctx, base) };
 }
 
 pub extern "win64" fn recomp_bind_cmp_descriptor_tables(ctx: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours run and the title passes a valid render context.
     unsafe { bind_descriptor_tables_impl::<true>(ctx, base) };
 }
 
@@ -894,7 +916,6 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
 
 pub extern "win64" fn recomp_bind_gfx_descriptor_tables_alt(ctx: *mut u8, dirty: u64) {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours run and the title passes a valid render context.
     unsafe { bind_gfx_descriptor_tables_alt_inner(ctx, dirty, base) };
 }
 
@@ -949,9 +970,9 @@ unsafe fn bind_root_cbv0_inline(ctx: *mut u8, mut vptr: u64, size: u32, base: us
 
 #[inline(always)]
 unsafe fn map_vertex_slot_inline(stream_id: u32, base: usize) -> i32 {
+    // SAFETY: verified against `FUN_14078b960` (`+0x078b960`).
     const TRAP_MASK: u64 = 0x000f_fff0_08cc_c0ee;
     let idx = (stream_id & 0xff) as usize;
-    // SAFETY: verified against `FUN_14078b960` (`+0x078b960`); `idx < 256` indexes the mapped slot table or calls the fallback at `base + MAP_VERTEX_SLOT_RVA`.
     unsafe {
         if (TRAP_MASK & (1u64 << (idx & 63))) == 0 {
             *((base + MAP_VERTEX_SLOT_TABLE_RVA) as *const i32).add(idx)
@@ -1182,7 +1203,6 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
 
 pub extern "win64" fn recomp_bind_draw_vertex_streams(geom: *const u8, mask_ptr: *const u32) -> u32 {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours run and the title passes valid `geom` and `mask_ptr` per `+0x0033cc0` ABI.
     unsafe { bind_draw_vertex_streams_inner(geom, mask_ptr, base) }
 }
 
@@ -1368,7 +1388,6 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
     let mut replaced = 0usize;
     for t in &targets {
-        // SAFETY: caller guarantees `base..base + size` is the mapped title image and `pool` is valid for detours.
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {
@@ -1414,21 +1433,17 @@ mod tests {
     fn clear_slots_avx2_and_scalar_preserve_exact_order_and_zero_all() {
         let mut ctx_words = vec![0u64; (CLEAR_SLOTS_END + 64) / 8];
         let ctx = ctx_words.as_mut_ptr() as *mut u8;
-        // SAFETY: `ctx_words` covers `0..CLEAR_SLOTS_END + 64` and is 8-byte aligned.
         let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
         let indices = [0usize, 3, 4, 17, 407, 408, 1025, CLEAR_SLOTS_COUNT - 1];
         for (k, &idx) in indices.iter().enumerate() {
-            // SAFETY: every `idx < CLEAR_SLOTS_COUNT`, so `base_ptr.add(idx)` lies within `ctx_words`.
             unsafe { base_ptr.add(idx).write(0x1000 + k) };
         }
 
         RELEASED.lock().unwrap().clear();
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: `avx2` was just detected, `ctx` covers `CLEAR_SLOTS_START..CLEAR_SLOTS_END`, and `record_release` is valid.
             unsafe { clear_slots_avx2(ctx, record_release) };
         } else {
-            // SAFETY: `ctx` covers `CLEAR_SLOTS_START..CLEAR_SLOTS_END` and `record_release` is valid.
             unsafe { clear_slots_scalar(ctx, record_release) };
         }
 
@@ -1436,10 +1451,80 @@ mod tests {
         let expected: Vec<usize> = (0..indices.len()).map(|k| 0x1000 + k).collect();
         assert_eq!(got, expected);
         for i in 0..CLEAR_SLOTS_COUNT {
-            // SAFETY: `i < CLEAR_SLOTS_COUNT`, so `base_ptr.add(i)` is an initialized, aligned `usize` within `ctx_words`.
-            let val = unsafe { base_ptr.add(i).read() };
-            assert_eq!(val, 0);
+            assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
         }
+    }
+
+    static RELEASED_AVX512: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    unsafe extern "win64" fn record_release_avx512(_ctx: *mut u8, val: usize) {
+        RELEASED_AVX512.lock().unwrap().push(val);
+    }
+
+    /// AVX-512 equivalence: the 8-pointers-per-`_mm512_loadu_si512` path must
+    /// release slots in exactly the same ascending order as AVX2/scalar and
+    /// invalidate all slots.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn clear_slots_avx512_matches_scalar_exact_order_and_zero_all() {
+        if !std::arch::is_x86_feature_detected!("avx512f") {
+            eprintln!("skipping clear_slots_avx512 equivalence test: CPU lacks avx512f");
+            return;
+        }
+        let mut ctx_words = vec![0u64; (CLEAR_SLOTS_END + 64) / 8];
+        let ctx = ctx_words.as_mut_ptr() as *mut u8;
+        let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
+        // Spans a fully-populated 8-lane group (40..=47), adjacent lanes, a
+        // sparse middle region and the very last slot.
+        let indices = [
+            0usize,
+            3,
+            4,
+            17,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            407,
+            408,
+            1025,
+            CLEAR_SLOTS_COUNT - 1,
+        ];
+        let expected: Vec<usize> = (0..indices.len()).map(|k| 0x1000 + k).collect();
+        let refill = |base_ptr: *mut usize| {
+            for (k, &idx) in indices.iter().enumerate() {
+                unsafe { base_ptr.add(idx).write(0x1000 + k) };
+            }
+        };
+
+        // Scalar reference order.
+        refill(base_ptr);
+        RELEASED_AVX512.lock().unwrap().clear();
+        unsafe { clear_slots_scalar(ctx, record_release_avx512) };
+        let scalar_released = RELEASED_AVX512.lock().unwrap().clone();
+        assert_eq!(scalar_released, expected, "scalar release order");
+        for i in 0..CLEAR_SLOTS_COUNT {
+            assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
+        }
+
+        // AVX-512 must reproduce the exact same order and invalidation.
+        refill(base_ptr);
+        RELEASED_AVX512.lock().unwrap().clear();
+        unsafe { clear_slots_avx512(ctx, record_release_avx512) };
+        let avx512_released = RELEASED_AVX512.lock().unwrap().clone();
+        assert_eq!(avx512_released, expected, "avx512 release order");
+        for i in 0..CLEAR_SLOTS_COUNT {
+            assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
+        }
+
+        // A second pass over the already-zeroed array must release nothing.
+        RELEASED_AVX512.lock().unwrap().clear();
+        unsafe { clear_slots_avx512(ctx, record_release_avx512) };
+        assert!(RELEASED_AVX512.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -38,7 +38,6 @@ const FAST: Set = &[
     ("VICTORY_ASYNC_ALIAS", "1"),
     ("VICTORY_PIPELINE_WAIT_MS", "5"),
     ("VICTORY_PIPELINE_BOOK", "1"),
-    ("VICTORY_DSTORAGE_PRIORITY", "below"),
     ("VICTORY_PICKED_WRITES", "2"),
     ("VICTORY_PRECISE_BARRIERS", "1"),
     ("VICTORY_TITLE_CBV_ALIGN", "256"),
@@ -64,8 +63,6 @@ const GPU_OPT: Set = &[
     ("VICTORY_NATIVE_FP16", "1"),
     ("VICTORY_MESH_SPLIT", "0"),
     ("VICTORY_JOIN_BORROW", "1"),
-    ("VICTORY_POOL_BLOCK_MB", "16"),
-    ("VICTORY_RIPE_BLOCKS", "4"),
     ("VICTORY_RECOMP", "2"),
 ];
 const GPU_OPT_NO_RT: Set = &[("VICTORY_RT_PRESET", "nort")];
@@ -92,6 +89,7 @@ const NVIDIA: Set = &[
     ("VICTORY_TITLE_CBV_ALIGN", "all"),
     ("VICTORY_TITLE_RING_PAGES", "96"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    ("VICTORY_CARD_BUFFERS_MB", "1536"),
     ("VICTORY_CARD_WINDOWS_MB", "0"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_SYNC_FINE", "1"),
@@ -167,6 +165,8 @@ pub(super) struct Choices {
     pub prepare: bool,
     /// Index of [`PROMPT_STYLES`] (`VICTORY_PROMPTS`: Xbox default, PlayStation, or Keyboard).
     pub prompts: usize,
+    /// Enable the custom in-game phone YouTube app (`VICTORY_PHONE_YOUTUBE=1`, off by default).
+    pub phone_youtube: bool,
     /// Active save profile name (`""` = built-in `"Default"` profile backed by
     /// the existing `<data>/<TitleId>/saves` folder).
     pub save_profile: String,
@@ -276,6 +276,7 @@ impl Default for Choices {
             skip_intro: false,
             prepare: false,
             prompts: 0,
+            phone_youtube: false,
             save_profile: String::new(),
             extra: String::new(),
         }
@@ -350,28 +351,6 @@ impl Choices {
             c.apply_vendor_defaults(v);
         }
         c
-    }
-
-    /// Applies VRAM-tier defaults for lower-VRAM GPUs (8–12 GB) so first-time
-    /// users do not launch straight into 4K G-buffers that overflow local VRAM.
-    pub(super) fn apply_vram_defaults(&mut self, vram_mb: u64) {
-        if vram_mb == 0 {
-            return;
-        }
-        if vram_mb <= 8704 {
-            self.series_s = true;
-            self.output = "1920x1080".to_owned();
-            if self.fsr == 0 {
-                self.fsr = 1;
-            }
-            self.ray_tracing = false;
-        } else if vram_mb <= 12800 {
-            self.output = "2560x1440".to_owned();
-            if self.fsr == 0 {
-                self.fsr = 1;
-            }
-            self.ray_tracing = false;
-        }
     }
 
     /// Applies vendor-recommended settings (used both on initial auto-detect
@@ -473,6 +452,7 @@ impl Choices {
         {
             c.prompts = pos;
         }
+        c.phone_youtube = on("phone_youtube", c.phone_youtube);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
@@ -519,6 +499,7 @@ impl Choices {
             ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
             ("prompts", prompts),
+            ("phone_youtube", bit(self.phone_youtube)),
             ("save_profile", self.save_profile.as_str()),
             ("extra", self.extra.as_str()),
         ];
@@ -620,6 +601,9 @@ impl Choices {
         {
             set("VICTORY_PROMPTS", key);
         }
+        if self.phone_youtube {
+            set("VICTORY_PHONE_YOUTUBE", "1");
+        }
         let out_res = self.output.trim();
         if !out_res.is_empty() && !out_res.eq_ignore_ascii_case("3840x2160") {
             set("VICTORY_OUTPUT", out_res);
@@ -652,12 +636,48 @@ impl Choices {
 }
 
 /// The settings typed in: `VICTORY_` names only, the rest is left out.
+/// Settings are split by `;` or a new line, and also where a blank is
+/// followed by another `VICTORY_NAME=` (several typed on one line); one pair
+/// of quotes around a value is taken off.
 pub(super) fn extra(text: &str) -> BTreeMap<String, String> {
     text.split([';', '\n'])
+        .flat_map(one_line_settings)
         .filter_map(|part| part.split_once('='))
-        .map(|(k, v)| (k.trim().to_uppercase(), v.trim().to_owned()))
+        .map(|(k, v)| (k.trim().to_uppercase(), unquoted(v.trim()).to_owned()))
         .filter(|(k, _)| k.strip_prefix("VICTORY_").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
         .collect()
+}
+
+/// `part` cut before each blank-led `VICTORY_NAME=` after its start, so that
+/// `VICTORY_A=1 VICTORY_B=2` is two settings; a value with blanks in it (a
+/// path) stays whole unless a setting name follows a blank inside it.
+fn one_line_settings(part: &str) -> Vec<&str> {
+    let starts_setting = |rest: &str| {
+        let Some((name, _)) = rest.split_once('=') else { return false };
+        name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_"))
+            && name.len() > 8
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut cuts = vec![0];
+    let mut prev_blank = false;
+    for (i, c) in part.char_indices() {
+        if prev_blank && !c.is_whitespace() && i > 0 && starts_setting(&part[i..]) {
+            cuts.push(i);
+        }
+        prev_blank = c.is_whitespace();
+    }
+    cuts.push(part.len());
+    cuts.windows(2).map(|w| &part[w[0]..w[1]]).collect()
+}
+
+/// `value` without one pair of matching quotes around it.
+fn unquoted(value: &str) -> &str {
+    for q in ['"', '\''] {
+        if let Some(inner) = value.strip_prefix(q).and_then(|v| v.strip_suffix(q)) {
+            return inner;
+        }
+    }
+    value
 }
 
 #[cfg(test)]
@@ -787,6 +807,7 @@ mod tests {
             skip_intro: true,
             prepare: true,
             prompts: 1,
+            phone_youtube: true,
             save_profile: "Testing".into(),
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
@@ -808,7 +829,7 @@ mod tests {
         assert_eq!(nv_env["VICTORY_TITLE_RING_PAGES"], "96");
         assert!(!nv_env.contains_key("VICTORY_CARD_ALL"));
         assert_eq!(nv_env["VICTORY_CARD_BUFFERS_MIN_KB"], "64");
-        assert!(!nv_env.contains_key("VICTORY_CARD_BUFFERS_MB"));
+        assert_eq!(nv_env["VICTORY_CARD_BUFFERS_MB"], "1536");
         assert_eq!(nv_env["VICTORY_CARD_WINDOWS_MB"], "0");
         assert_eq!(nv_env["VICTORY_RIPE_BLOCKS"], "0");
         assert_eq!(nv_env["VICTORY_SYNC_FINE"], "1");
@@ -941,5 +962,43 @@ mod tests {
         assert_eq!(s["VICTORY_RELAY"], "1");
         assert!(s.keys().all(|k| k.starts_with("VICTORY_")));
         assert_eq!(extra(&typed.extra).len(), 1);
+    }
+
+    #[test]
+    fn several_settings_on_one_line_and_quoted_values() {
+        // Typed on one line with a blank between them (issue #7): both are
+        // read, and the quotes around the path are taken off.
+        let s = extra(r#"VICTORY_DLSSG=3 VICTORY_DLSSG_DIR="D:\Games\dlss5nr""#);
+        assert_eq!(s["VICTORY_DLSSG"], "3");
+        assert_eq!(s["VICTORY_DLSSG_DIR"], r"D:\Games\dlss5nr");
+        // A value with blanks stays whole, and one in quotes keeps its blanks.
+        let s = extra(r"VICTORY_DLSSG_DIR=D:\My Games\dlss5nr; victory_x='a b'");
+        assert_eq!(s["VICTORY_DLSSG_DIR"], r"D:\My Games\dlss5nr");
+        assert_eq!(s["VICTORY_X"], "a b");
+        let s = extra(r#"VICTORY_DLSSG_DIR="C:\My Games\dlss5nr""#);
+        assert_eq!(s["VICTORY_DLSSG_DIR"], r"C:\My Games\dlss5nr");
+        // The only value, with blanks in it to its end, is not cut.
+        let s = extra("VICTORY_A=hello world");
+        assert_eq!(s["VICTORY_A"], "hello world");
+        // A blank before something that is not a setting name does not cut.
+        let s = extra("VICTORY_A=1 2 VICTORY_ B=3");
+        assert_eq!(s["VICTORY_A"], "1 2 VICTORY_ B=3");
+        assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn semicolons_new_lines_and_bad_fragments_read_as_before() {
+        // `;` and a new line still split settings, quoted or not.
+        let s = extra("VICTORY_A=1;VICTORY_B=2\nVICTORY_C=3;");
+        assert_eq!((s["VICTORY_A"].as_str(), s["VICTORY_B"].as_str(), s["VICTORY_C"].as_str()), ("1", "2", "3"));
+        // Lone or mismatched quotes are left as typed.
+        let s = extra("VICTORY_A=\"x\nVICTORY_B=\"y'");
+        assert_eq!((s["VICTORY_A"].as_str(), s["VICTORY_B"].as_str()), ("\"x", "\"y'"));
+        // Names that are not ours, empty names and names with blanks are out.
+        let s = extra("PATH=x; VICTORY_=2; VICTORY_A B=1; VICTORY_OK=1; VICTORY_BAD-NAME=2");
+        assert_eq!(s.len(), 1);
+        assert_eq!(s["VICTORY_OK"], "1");
+        // Typed in any case, ours are read as before.
+        assert_eq!(extra("victory_relay = 1")["VICTORY_RELAY"], "1");
     }
 }

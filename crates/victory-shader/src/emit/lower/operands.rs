@@ -364,6 +364,10 @@ impl<'a> Lower<'a> {
 
     /// Whether SM 6.2 native 16-bit `half` codegen is active for this shader.
     pub(crate) fn native_f16_on(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = super::TEST_NATIVE_FP16.get() {
+            return on && !f16_nearest_on();
+        }
         super::super::native_fp16() && !f16_nearest_on()
     }
 
@@ -1292,6 +1296,8 @@ impl<'a> Lower<'a> {
         self.write(inst, Reg::V(reg), x, guard);
         if guard.is_none()
             && Self::sdwa_dst(inst).is_none()
+            && v.sdwa.is_none()
+            && v.dpp.is_none()
             && let Some(new) = inst.write(Reg::V(reg))
         {
             self.floats.insert(new, f);
@@ -1800,8 +1806,8 @@ impl<'a> Lower<'a> {
         let scale = bias.map(|b| self.unary(21, b)); // 2^bias
         // The coordinates a texture has none of stay undefined (as DXIL wants).
         let mut g = vec![self.s.m.undef(self.s.t.f32); 6];
-        for (k, &coord) in cs[..spatial.min(3)].iter().enumerate() {
-            let x = self.as_int(coord);
+        for k in 0..spatial.min(3) {
+            let x = self.as_int(cs[k]);
             let [x0, x1, x2] = [base, across, down].map(|at| {
                 let r = self.read_lane(x, at);
                 self.as_float(r)
@@ -1838,3 +1844,4 @@ impl<'a> Lower<'a> {
     }
 
 }
+

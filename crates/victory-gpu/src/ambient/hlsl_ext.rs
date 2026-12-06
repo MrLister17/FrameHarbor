@@ -28,6 +28,8 @@ pub(super) const SOURCE_EXT: &str = r#"
 #define PROBE_AT 208
 #define BOUNCE_AT 224
 #define INT_MEAN_AT 240
+#define INDOOR_AT 48
+#define CAM_INDOOR_AT 52
 #define OUT_FROM 0.1
 #define OUT_TO 0.25
 #define LIT_FROM 0.02
@@ -79,6 +81,22 @@ bool garbage(float3 c) {
 #else
     return magenta || green;
 #endif
+#endif
+}
+
+// Reflection-safe garbage filter: rejects NaN/Inf/negative and saturated
+// magenta/neon-green corruption without blacking out valid deep-blue sky
+// reflections on outdoor glass, cars, or water.
+bool garbage_refl(float3 c) {
+#if AMBIENT_FILTER == 0
+    return !ok3(c) || any(c < 0.0);
+#else
+    if (!ok3(c) || any(c < 0.0)) return true;
+    float lo = min(c.r, c.b);
+    float hi = max(c.r, c.b);
+    bool magenta = c.g < 0.1 * lo && lo > 0.35 * hi && hi > 0.15;
+    bool green = c.g > 1.8 * max(c.r, c.b) && c.g > 0.05;
+    return magenta || green;
 #endif
 }
 
@@ -239,18 +257,91 @@ float cached_interior_at(float2 uv, float ref_z) {
     return wsum > 0.0 ? saturate(isum / wsum) : 0.0;
 }
 
-// 3x3 column interior summary for 3D volume/froxel passes (alpha & air).
-float cached_col_interior(float2 uv) {
+// `VICTORY_AMBIENT_WINDOW_AIR`: with the camera in a room, a column that sees
+// the outdoors through a window or open door still holds the room's air in
+// front of the glass. The volume passes bound those froxels like the room's,
+// up to the window's depth; the outdoors beyond it is left alone.
+//
+// Near-camera weighted interior share (`stats[CAM_INDOOR_AT]`): distinguishes
+// whether the camera itself is indoors or outdoors even when looking straight
+// through a large storefront window or panoramic room window.
+float cam_indoor_share() {
+    float v = asfloat(stats.Load(CAM_INDOOR_AT));
+    return ok1(v) ? saturate(v) : 0.0;
+}
+
+// How much the camera itself is indoors (`stats[CAM_INDOOR_AT]`): distinguishes
+// indoors-looking-out (high) from outdoors-looking-into-a-storefront (low).
+float window_air_weight() {
+    if (extra_u == 0u) return 0.0;
+    return smoothstep(0.42, 0.72, cam_indoor_share());
+}
+
+// The depth of the opening a window column looks through: the farthest
+// interior surface around it (the wall or frame the window sits in), from the
+// exact stencil cache; 0 when none is near.
+float window_depth(float2 uv) {
+    int2 c = int2(uv * float2(CACHED_W, CACHED_H));
+    float z = 0.0;
+    // Rings out to about a fifth of the view, so the middle of a door seen
+    // up close finds its frame too.
+    static const int RINGS[4] = { 16, 40, 80, 140 };
+    for (int ring = 0; ring < 4 && z <= 0.0; ring++) {
+        int r = RINGS[ring];
+        for (int k = 0; k < 8; k++) {
+            int2 o = int2(k == 0 || k == 1 || k == 7 ? r : (k == 3 || k == 4 || k == 5 ? -r : 0),
+                          k == 1 || k == 2 || k == 3 ? r : (k == 5 || k == 6 || k == 7 ? -r : 0));
+            float sz = cached_signed_z_at(c + o);
+            if (sz < 0.0) z = max(z, -sz);
+        }
+    }
+    return z;
+}
+
+// The view depth of a froxel slice. The title's own slice distribution is
+// not read here: an exponential one from the camera's near plane to
+// WINDOW_AIR_FAR metres, the usual froxel layout, is assumed; the fade below
+// leaves a margin either side of the window.
+#define WINDOW_AIR_FAR 128.0
+float slice_depth(float slice, float slices) {
+    float n = max(near, 0.05);
+    return n * pow(WINDOW_AIR_FAR / n, (slice + 0.5) / slices);
+}
+
+// How much a froxel of a window column is the room's air: 1 in front of the
+// opening, fading to 0 just past it.
+float window_air_at(float2 uv, float slice, float slices, float weight) {
+    if (weight <= 0.0) return 0.0;
+    float zw = window_depth(uv);
+    if (zw <= 0.0) return 0.0;
+    float z = slice_depth(slice, slices);
+    return weight * (1.0 - smoothstep(zw * 0.95, zw * 1.15, z));
+}
+
+// 3x3 column interior summary for 3D volume/froxel passes (alpha & air),
+// also returning the nearest interior depth in the column (`min_int_z`) so
+// outdoor views looking into storefront windows leave froxels in front of and
+// at the exterior glass untouched.
+float cached_col_interior_near(float2 uv, out float min_int_z) {
+    min_int_z = 1000.0;
     if (!stencil_cache_ready()) return 0.0;
     int2 c = int2(uv * float2(CACHED_W, CACHED_H));
     float sum = 0.0;
     for (int dy = -2; dy <= 2; dy += 2) {
         for (int dx = -2; dx <= 2; dx += 2) {
             float sz = cached_signed_z_at(c + int2(dx, dy));
-            sum += (sz < 0.0) ? 1.0 : 0.0;
+            if (sz < 0.0) {
+                sum += 1.0;
+                min_int_z = min(min_int_z, -sz);
+            }
         }
     }
     return sum / 9.0;
+}
+
+float cached_col_interior(float2 uv) {
+    float ignored;
+    return cached_col_interior_near(uv, ignored);
 }
 
 float3 cached_pos_vs(CamFrame cf, int2 p) {
@@ -319,10 +410,10 @@ float3 interior_portal_floor(float window_mem) {
     float sp_luma = energy(max(sp.rgb, 0.0));
     float day_gate = smoothstep(0.15, 1.2, sp_luma);
     if (day_gate <= 0.0) return float3(0, 0, 0);
-    float3 day_tint = lerp(float3(1.02, 0.99, 0.94) * sp_luma, max(sp.rgb, 0.0), 0.20);
-    float3 portal = day_tint * (0.045 * day_gate * window_mem);
+    float3 day_tint = lerp(float3(1.02, 0.99, 0.94) * sp_luma, max(sp.rgb, 0.0), 0.18);
+    float3 portal = day_tint * (0.105 * day_gate * window_mem);
     float pl = dot(portal, LUMA);
-    if (pl > 0.26) portal *= 0.26 / pl;
+    if (pl > 0.85) portal *= 0.85 / pl;
     return portal;
 }
 
@@ -351,7 +442,7 @@ float3 room_bounce_base() {
     return max(base, float3(0.018, 0.017, 0.015));
 }
 
-#if defined(RAYMISS) || defined(MIRROR_EXT) || defined(RAISE_EXT) || defined(SECONDARY_U32) || defined(SECONDARY_F32) || defined(SECONDARY_F16) || defined(ADD_LIGHTS) || defined(CACHE_DEPTH) || defined(TALLY_RAW) || defined(PLACE_EXT) || defined(GATHER_EXT)
+#if defined(RAYMISS) || defined(RAISE_EXT) || defined(SECONDARY_U32) || defined(SECONDARY_F32) || defined(SECONDARY_F16) || defined(ADD_LIGHTS) || defined(CACHE_DEPTH) || defined(TALLY_RAW) || defined(PLACE_EXT) || defined(GATHER_EXT)
 Texture2D<float> depth : register(t0);
 
 float3 seen(int2 p, float2 size) {
@@ -976,8 +1067,13 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
 #ifdef RAYMISS
 // Post-`CS_RayMiss` half-resolution reflection bound (`1280x720`, R11G11B10F at
-// `(1, 104)`) using exact ray direction `(1, 88)` AND exact per-pixel cached
-// interior stencil (`extra[EXTRA_DEPTH..]`). Never bypassed indoors by windows!
+// `(1, 104)`). Verified against Xbox Scarlett `CS_RayMiss` disassembly:
+// - `t0` (`RAYMISS_DEPTH`, `(1, 96)`) stores linear view-space Z in meters (NOT
+//   hardware reversed-Z), with `0.0` on non-glass pixels during Alpha passes.
+// - `t1` (`RAYMISS_META`, `(1, 88)`) packs the 12+12-bit octahedral world-space
+//   surface normal `N` in bits 0..23, invalid/untraced flag in bit 29, and SSR
+//   hit tag `1` in bits 30..31. True reflected ray is `reflect(V, N)`.
+// - `extra_u & 3` carries `reflect_type` (`0 = Opaque`, `1 = Glass`, `2 = Water`).
 Texture2D<uint> ray_meta : register(t1);
 ByteAddressBuffer view_buf : register(t2);
 RWTexture2D<float3> ray_out : register(u0);
@@ -987,6 +1083,20 @@ groupshared float gs_rsky_open;
 groupshared float gs_rglobal_open;
 groupshared float3 gs_rroom_base;
 groupshared float gs_rfirefly_cap;
+
+void around_cached(int2 p, float2 size, float z, float noise, out uint q[4], out float w[4]) {
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    for (int k = 0; k < 4; k++) {
+        int2 at = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float there = cached_z_at(int2((float2(at) + 0.5) * float2(CACHED_W, CACHED_H) / float2(PX, PY)));
+        float dz = there > 0.01 ? abs(there - z) / max(z, 0.05) : 0.0;
+        float2 b = float2(k & 1 ? f.x : 1.0 - f.x, k >> 1 ? f.y : 1.0 - f.y);
+        w[k] = (b.x * b.y + 1e-3) / (0.02 + dz);
+        q[k] = uint(at.y * PX + at.x);
+    }
+}
 
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
@@ -1016,33 +1126,48 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
     int2 p = int2(at.xy);
     uint packed = ray_meta.Load(int3(p, 0));
-    // (packed >> 30) == 1 marks a screen-space reflection (SSR) hit: keep it!
-    if ((packed >> 30u) == 1u) return;
+    // (packed >> 30) == 1 marks an SSR hit; bit 29 (0x20000000) marks an invalid/untraced pixel.
+    if ((packed >> 30u) == 1u || (packed & 0x20000000u) != 0u) return;
 
     float2 size = float2(width, height);
-    float3 c = seen(p, size);
-    if (c.z > 900.0) return;
+    // `RAYMISS_DEPTH` stores linear view-space depth in meters directly.
+    float z = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    if (!ok1(z) || z <= 0.01 || z > 900.0) return;
+    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    float3 c = float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 
+    bool is_glass = (extra_u & 3u) == 1u;
     float2 uv = (float2(p) + 0.5) / size;
-    float interior = cached_interior_at(uv, c.z);
+    // A window's camera-facing surface reflects the space the camera is in, NOT
+    // the opaque wall behind the glass (which is inverted for both outdoor
+    // storefronts and indoor rooms looking outside).
+    float interior = is_glass
+        ? (stencil_cache_ready() ? smoothstep(0.32, 0.65, cam_indoor_share()) : 0.0)
+        : cached_interior_at(uv, c.z);
 
-    // Exterior pixel fast-path when no stencil says interior.
-    if (interior < 0.25 && probe == 0u && air <= 0.0 && gs_rglobal_open >= 1.0) {
+    // Exterior pixel (or outdoor camera viewing exterior glass) fast-path:
+    // preserve natural sky/street reflections, only sanitize NaN/negative/fireflies.
+    if (interior < 0.25 && (is_glass || (probe == 0u && air <= 0.0 && gs_rglobal_open >= 1.0))) {
         float3 rw = ray_out[p];
-        float re = ok3(rw) ? energy(max(rw, 0.0)) : 0.0;
-        if (!ok3(rw) || any(rw < 0.0) || re > gs_rfirefly_cap) {
-            ray_out[p] = (!ok3(rw) || any(rw < 0.0)) ? float3(0, 0, 0) : rw * (gs_rfirefly_cap / re);
+        bool bad = garbage_refl(rw);
+        float re = bad ? 0.0 : energy(rw);
+        if (bad || re > gs_rfirefly_cap) {
+            ray_out[p] = bad ? float3(0, 0, 0) : rw * (gs_rfirefly_cap / re);
         }
         return;
     }
 
     uint q[4];
     float w[4];
-    around(p, size, c.z, noise_at(p), q, w);
+    around_cached(p, size, c.z, noise_at(p), q, w);
 
-    float3 world_dir = decode_oct12_ws(packed);
+    // Reconstruct the true reflected ray from the packed world-space surface normal.
+    float3 n_ws = decode_oct12_ws(packed);
     CamFrame cf = gs_rcf;
-    float3 r = cf.valid ? world_dir_to_view(cf, world_dir) : normalize(c);
+    float3 v_vs = normalize(c);
+    float3 n_vs = cf.valid ? world_dir_to_view(cf, n_ws) : -v_vs;
+    if (dot(n_vs, v_vs) > 0.0) n_vs = -n_vs;
+    float3 r = reflect(v_vs, n_vs);
 
     float4 sr = 0, sg = 0, sb = 0, so = 0;
     float sum = 0;
@@ -1094,7 +1219,7 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
 
     float3 raw_was = ray_out[p];
-    bool bad = !ok3(raw_was) || any(raw_was < 0.0);
+    bool bad = garbage_refl(raw_was);
     float3 was = bad ? float3(0, 0, 0) : raw_was;
     float has = energy(was);
     if (has > gs_rfirefly_cap) {
@@ -1135,15 +1260,44 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
 #ifdef MIRROR_EXT
 // Full-res reflection stand-in after `CS_TemporalResolve*` (Opaque, Glass,
-// Water) using exact per-pixel cached interior stencil (`extra[EXTRA_DEPTH..]`)
-// so indoor floors, counters, coolers, fish tanks, and eyes NEVER reflect sky
-// blue even when large windows or patio doors are on screen.
+// Water). Uses `depth_tex` as `Texture2D<float4>` so Glass passes can read
+// channel `.y` of Alpha Depth `(0, 936)` (`t58`, `extra_u & 4`) even when its
+// resolution differs from the full-res output, and classifies Glass by
+// `cam_indoor_share()` rather than the opaque wall behind the window.
+Texture2D<float4> depth_tex : register(t0);
 RWTexture2D<uint> light : register(u0);
 groupshared float4 gs_mbands[BANDS];
 groupshared float gs_msky_open;
 groupshared float gs_mglobal_open;
 groupshared float3 gs_mroom_base;
 groupshared float gs_mfirefly_cap;
+
+float3 seen_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1) {
+    int2 dp = is_glass
+        ? clamp(int2((float2(p) + 0.5) * float2(dsize) / size), int2(0, 0), dsize - 1)
+        : clamp(p, int2(0, 0), dsize - 1);
+    float4 s = depth_tex.Load(int3(dp, 0));
+    float d = use_ch1 ? s.y : s.x;
+    float z = min(near / max(d, 1e-7), 1000.0);
+    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+}
+
+void around_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1, float z, float noise, out uint q[4], out float w[4]) {
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    for (int k = 0; k < 4; k++) {
+        int2 at = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float there = is_glass
+            ? cached_z_at(int2((float2(at) + 0.5) * float2(CACHED_W, CACHED_H) / float2(PX, PY)))
+            : seen_mirror(int2((float2(at) + 0.5) * size / float2(PX, PY)), size, dsize, false, use_ch1).z;
+        float dz = (is_glass && there <= 0.01) ? 0.0 : abs(there - z) / max(z, 0.05);
+        float2 b = float2(k & 1 ? f.x : 1.0 - f.x, k >> 1 ? f.y : 1.0 - f.y);
+        w[k] = (b.x * b.y + 1e-3) / (0.02 + dz);
+        q[k] = uint(at.y * PX + at.x);
+    }
+}
 
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
@@ -1173,20 +1327,38 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     if (at.x >= width || at.y >= height) return;
 
+    uint dw, dh;
+    depth_tex.GetDimensions(dw, dh);
+    int2 dsize = int2(max(dw, 1u), max(dh, 1u));
+    uint target = extra_u & 3u;
+    bool is_glass = (target == 1u);
+    bool use_ch1 = (extra_u & 4u) != 0u;
+
     float2 size = float2(width, height);
     int2 p = int2(at.xy);
-    float3 c = seen(p, size);
+    float3 c = seen_mirror(p, size, dsize, is_glass, use_ch1);
     if (c.z > 900.0) return;
 
     float2 uv = (float2(p) + 0.5) / size;
-    float interior = cached_interior_at(uv, c.z);
+    float interior = is_glass
+        ? (stencil_cache_ready() ? smoothstep(0.32, 0.65, cam_indoor_share()) : 0.0)
+        : cached_interior_at(uv, c.z);
 
-    // Exterior fast-path: skip SH & neighbor normals when fully outdoors.
-    if (interior < 0.2 && probe == 0u && air <= 0.0 && gs_mglobal_open >= 1.0) return;
+    // Exterior fast-path (and outdoor camera viewing exterior glass): preserve
+    // natural reflections and only sanitize corruption/fireflies.
+    if (interior < 0.2 && (is_glass || (probe == 0u && air <= 0.0 && gs_mglobal_open >= 1.0))) {
+        float3 rw = unpack(light[p]);
+        bool bad = garbage_refl(rw);
+        float re = bad ? 0.0 : energy(rw);
+        if (bad || re > gs_mfirefly_cap) {
+            light[p] = pack(bad ? float3(0, 0, 0) : rw * (gs_mfirefly_cap / re));
+        }
+        return;
+    }
 
     uint q[4];
     float w[4];
-    around(p, size, c.z, noise_at(p), q, w);
+    around_mirror(p, size, dsize, is_glass, use_ch1, c.z, noise_at(p), q, w);
 
     float local_sum = 0, local_w = 0;
     if (probe != 0u && interior < 0.5) {
@@ -1207,8 +1379,11 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (interior < 0.2 && view_open >= 1.0 && air <= 0.0) return;
     }
 
-    float3 l = seen(p + int2(-1, 0), size), r_nb = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d_nb = seen(p + int2(0, 1), size);
+    int2 step_px = is_glass ? max(int2(1, 1), int2(size / float2(dsize) + 0.5)) : int2(1, 1);
+    float3 l = seen_mirror(p + int2(-step_px.x, 0), size, dsize, is_glass, use_ch1);
+    float3 r_nb = seen_mirror(p + int2(step_px.x, 0), size, dsize, is_glass, use_ch1);
+    float3 u = seen_mirror(p + int2(0, -step_px.y), size, dsize, is_glass, use_ch1);
+    float3 d_nb = seen_mirror(p + int2(0, step_px.y), size, dsize, is_glass, use_ch1);
     float3 dx = abs(l.z - c.z) < abs(r_nb.z - c.z) ? c - l : r_nb - c;
     float3 dy = abs(u.z - c.z) < abs(d_nb.z - c.z) ? c - u : d_nb - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -1247,7 +1422,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (open >= 1.0 && air <= 0.0) return;
 
     float3 raw_was = unpack(light[p]);
-    bool bad = garbage(raw_was);
+    bool bad = garbage_refl(raw_was);
     float3 was = bad ? float3(0, 0, 0) : raw_was;
     float has = energy(was);
     bool modified = bad;
@@ -1317,8 +1492,21 @@ void bound_alpha_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
     float2 uv = (float2(at.xy) + 0.5) / float2(w, h);
     bool has_st = stencil_cache_ready();
-    float col_int = has_st ? cached_col_interior(uv) : 0.0;
+    float min_int_z = 1000.0;
+    float col_int = has_st ? cached_col_interior_near(uv, min_int_z) : 0.0;
     float int_w = has_st ? smoothstep(0.25, 0.65, col_int) : 0.0;
+    // Standing outdoors looking into a storefront: leave froxels in front of
+    // and at the exterior storefront glass untouched, clamping only behind it.
+    if (has_st && int_w > 0.0) {
+        float cam_in = cam_indoor_share();
+        if (cam_in < 0.45 && min_int_z < 900.0) {
+            float z_slice = slice_depth(float(at.z), float(d));
+            float behind_glass = smoothstep(min_int_z * 0.90, min_int_z * 1.15, z_slice);
+            int_w *= lerp(behind_glass, 1.0, smoothstep(0.20, 0.45, cam_in));
+        }
+    }
+    if (has_st && int_w < 1.0)
+        int_w = max(int_w, window_air_at(uv, float(at.z), float(d), window_air_weight()));
     // When exact interior stencil is cached, leave exterior/underwater/sky
     // froxels 100% untouched so underwater or night scenes never get 32x16
     // blocky dark squares from low sky/diffuse readings.
@@ -1406,8 +1594,19 @@ void clear_air_ext(uint3 at : SV_DispatchThreadID) {
 
     float2 uv = (float2(at.xy) + 0.5) / float2(w, h);
     bool has_st = stencil_cache_ready();
-    float col_int = has_st ? cached_col_interior(uv) : 0.0;
+    float min_int_z = 1000.0;
+    float col_int = has_st ? cached_col_interior_near(uv, min_int_z) : 0.0;
     float int_w = has_st ? smoothstep(0.25, 0.65, col_int) : 1.0;
+    if (has_st && int_w > 0.0) {
+        float cam_in = cam_indoor_share();
+        if (cam_in < 0.45 && min_int_z < 900.0) {
+            float z_slice = slice_depth(float(at.z), float(d));
+            float behind_glass = smoothstep(min_int_z * 0.90, min_int_z * 1.15, z_slice);
+            int_w *= lerp(behind_glass, 1.0, smoothstep(0.20, 0.45, cam_in));
+        }
+    }
+    if (has_st && int_w < 1.0)
+        int_w = max(int_w, window_air_at(uv, float(at.z), float(d), window_air_weight()));
     // Only act on interior columns when stencil cache is active, leaving
     // outdoor atmosphere, underwater scattering, and volumetric sunlight rays 100% untouched.
     if (has_st && int_w <= 0.0) return;
@@ -1877,6 +2076,39 @@ void collide_particles(uint3 at : SV_DispatchThreadID) {
     particle_state.Store3(off, asuint(pos));
     particle_state.Store4(off + 36u, asuint(float4(vel_dir, speed)));
     particle_state.Store(off + 76u, flags);
+}
+#endif
+
+#ifdef GLASS_DEBUG_U32
+Texture2D<uint4> t58_tex : register(t0);
+RWTexture2D<uint> out_u32 : register(u0);
+
+[RootSignature(RS_EXT)]
+[numthreads(8, 8, 1)]
+void glass_debug_u32(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    if (extra_u == 1u) {
+        out_u32[at.xy] = pack(float3(3.0, 0.0, 3.0));
+        return;
+    }
+    uint dw, dh;
+    t58_tex.GetDimensions(dw, dh);
+    int2 dsize = int2(max(dw, 1u), max(dh, 1u));
+    int2 dp = clamp(int2((float2(at.xy) + 0.5) * float2(dsize) / float2(width, height)), int2(0, 0), dsize - 1);
+    uint2 g = t58_tex.Load(int3(dp, 0)).xy;
+    bool hit = (g.x != 0u || g.y != 0u);
+    out_u32[at.xy] = pack(hit ? float3(0.0, 3.0, 0.0) : float3(3.0, 0.0, 0.0));
+}
+#endif
+
+#ifdef GLASS_DEBUG_F4
+RWTexture2D<float4> out_f4 : register(u0);
+
+[RootSignature(RS_EXT)]
+[numthreads(8, 8, 1)]
+void glass_debug_f4(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    out_f4[at.xy] = float4(0.0, 3.0, 3.0, 1.0);
 }
 #endif
 "#;

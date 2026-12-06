@@ -48,8 +48,9 @@ pub use hdr::hdr_clamp_on;
 pub use lds_gs::lds_bounds_on;
 pub use scrub::nan_scrub_key;
 pub use settings::{
-    PixelMask, host_max_wave, host_native_fp16, host_nvidia, host_settings, legacy_mul_key,
-    nvidia_mode, parse_nvidia_mode, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
+    PixelMask, bvh_va_cache_on, host_hw_bvh_active, host_hw_bvh_opcode, host_max_wave,
+    host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_mul_key, nvidia_mode,
+    parse_nvidia_mode, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
     set_host_rdna, set_thread_max_wave, with_pixel_mask,
 };
 pub(super) use settings::*;
@@ -605,6 +606,9 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Early-exit block for out-of-bounds lanes when `counted` splits the entry
+    /// block; these lanes skip `self.s.entry` and must keep `Term::Ret`.
+    counted_done: Option<usize>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -925,7 +929,11 @@ impl<'a> Lower<'a> {
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
-                } else {
+                } else if host_max_wave() == 32 {
+                    // Only emulate 64-lane waves as two exchanging 32-lane waves on
+                    // 32-lane-max GPUs (NVIDIA). On native Wave64 GPUs (AMD RDNA 2/3/4),
+                    // `VICTORY_WAVE32_RELAX=1` must never inject split-LDS barriers or a
+                    // cross-half LDS exchange: keep the hardware Wave64 instead.
                     // (Groups of several console waves too: each console wave is two host
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into
@@ -1250,6 +1258,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            counted_done: None,
         }
     }
 
@@ -1935,6 +1944,7 @@ impl<'a> Lower<'a> {
                 let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
                 self.s.m.terminate(original, Term::CondBr(runs, body, done));
                 self.s.m.terminate(done, Term::Ret);
+                self.counted_done = Some(done);
                 self.s.entry = body;
             }
         }
@@ -2029,6 +2039,7 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        self.flush_deferred_faults();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();

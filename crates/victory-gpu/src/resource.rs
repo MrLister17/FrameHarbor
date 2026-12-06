@@ -1217,6 +1217,11 @@ pub(crate) struct HostTexture {
     /// ([`there_now`]).
     read_at: std::sync::atomic::AtomicU64,
     after: std::sync::atomic::AtomicU64,
+    /// True once at least one real upload (`ahead::finish`, `PreludeUpload::finish_refresh`,
+    /// `prefill_levels`, or on-demand tile upload) has been scheduled/completed for this
+    /// host texture. Prevents `texture_slots_flip` from ever exposing raw recycled VRAM
+    /// from `pool.rs` when `Staging::refresh()` aborts at submission time.
+    pub(crate) ever_uploaded: std::sync::atomic::AtomicBool,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -1383,11 +1388,6 @@ fn pressure_side_now(percent: u64) -> u64 {
     let on = set.unwrap_or_else(crate::vram::gap_on);
     let stop = crate::vram::room_percent();
     let line = crate::vram::on().then(crate::vram::target_percent);
-    // On `<= 8 GB` cards, step down from 1024 -> 512 earlier (72%) and
-    // 512 -> 256 at 84% so the ~1.5-2 GiB texture budget does not thrash.
-    if matches!(crate::host::dedicated_vram_mb(), 1..=8192) {
-        return pressure_side(percent, Some(72), 84);
-    }
     pressure_side(percent, line.map(|line| midway(line, stop, on)), stop)
 }
 
@@ -1642,6 +1642,64 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
 /// bytes of title memory such copies' textures take whole.
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether `this` has a host copy whose contents are ready to be exposed to
+/// shaders as of completed GPU submission `finished`:
+/// - `Some(0)`: ready right now (either host-owned/GPU-written/prefilled, or
+///   uploaded and its submission has finished on the GPU).
+/// - `Some(after)` (`after > finished`): an upload was submitted on submission
+///   `after` and is still in flight on the GPU.
+/// - `None`: a title-written texture whose host copy has NEVER been uploaded
+///   (e.g. `Staging::refresh()` aborted at submission time), so flipping a slot
+///   to it would expose raw recycled `pool.rs` VRAM.
+#[cfg(windows)]
+pub(crate) fn copy_ready_for_flip(this: This, finished: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+    if this.is_null()
+        || !title_fills(this)
+        || crate::texture::host_wrote(this as usize)
+        || alias_of(this).is_some()
+    {
+        return Some(0);
+    }
+    let copy = made_copy(this)?;
+    if copy.gpu_written.any_submitted() || copy.prefilled.load(Acquire) > 0 {
+        return Some(0);
+    }
+    if !copy.ever_uploaded.load(Acquire) {
+        return None;
+    }
+    let after = copy.after.load(SeqCst);
+    if after <= finished { Some(0) } else { Some(after) }
+}
+
+/// Whether `this`'s host copy has already landed on the GPU and can be mirrored
+/// immediately without exposing unuploaded/in-flight VRAM.
+#[cfg(windows)]
+pub(crate) fn copy_landed(this: This) -> bool {
+    copy_ready_for_flip(this, crate::host::submissions().1) == Some(0)
+}
+
+/// Whether `this`'s host copy has actually received uploaded levels covering
+/// `whole`, so unclamping `partly_shown` to `whole` will not expose unuploaded
+/// top mips.
+#[cfg(windows)]
+pub(crate) fn copy_uploaded_covers(this: This, whole: u32) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    let Some(copy) = made_copy(this) else {
+        return false;
+    };
+    if copy.gpu_written.any_submitted() || copy.prefilled.load(Acquire) > 0 {
+        return true;
+    }
+    if !copy.ever_uploaded.load(Acquire) {
+        return false;
+    }
+    copy.holds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|(from, _)| from <= whole.max(copy.base))
+}
 
 /// Whether title texture `this` has a host copy now that holds the levels a
 /// view from level `first` shows: making its slot takes none of the card's
@@ -2394,8 +2452,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    let under_ceiling = memory.is_none_or(|[budget, used, ..]| budget == 0 || u128::from(used) * 100 < u128::from(budget) * 95);
-    if filled < floor && under_ceiling {
+    if filled < floor {
         return true;
     }
     match memory {
@@ -2515,30 +2572,18 @@ pub(crate) fn targets_room_kept() -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or_else(
-                || {
-                    let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
-                    match budget {
-                        Some(b) if b > 0 => (b / 4).min(3072 << 20),
-                        _ => 3072 << 20,
-                    }
-                },
-                |mb| mb.min(8192) << 20,
-            )
+            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     if !crate::toggled!("VICTORY_TARGETS_ROOM_SETTLE") {
         return most.saturating_sub(targets);
     }
-    // When the targets first reached half of what is kept for them — or the
-    // world has been running past frame 300 (so 8 GB / 1080p / Series S runs
-    // whose RTs stay under 1.5 GiB still settle instead of holding 1.6 GiB
-    // phantom reserve forever).
+    // When the targets first reached half of what is kept for them, plus
+    // one (0: they are under it).
     static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
-    let world_up = targets >= most / 2 || (targets >= (256 << 20) && crate::frame::current() >= 300);
-    let since = if world_up {
+    let since = if targets >= most / 2 {
         match SINCE.compare_exchange(0, now + 1, Relaxed, Relaxed) {
             Ok(_) => now + 1,
             Err(was) => was,
@@ -2646,6 +2691,33 @@ fn first_whole_of(first: u32, levels: u32, mapped: u64, bytes_from: impl Fn(u32)
     (first + 1..levels)
         .find(|&level| bytes_from(level).is_some_and(|bytes| bytes <= mapped))
         .unwrap_or(levels - 1)
+}
+
+/// Whether `mapped` bytes of the placed texture `desc` (viewed from `first`)
+/// cover at least one complete mip level that [`first_whole_level`] can clamp
+/// to cleanly without exposing unmapped top mips.
+#[cfg(windows)]
+pub(crate) fn has_whole_level(desc: &[u32; 14], first: u32, mapped: u64) -> bool {
+    let levels = (desc[7] >> 16).clamp(1, 16);
+    has_whole_of(first, levels, mapped, |level| placed_bytes_from(desc, level))
+}
+
+#[cfg(any(windows, test))]
+fn has_whole_of(first: u32, levels: u32, mapped: u64, bytes_from: impl Fn(u32) -> Option<u64>) -> bool {
+    let Some(all) = bytes_from(first) else {
+        return false;
+    };
+    if mapped >= all {
+        return true;
+    }
+    if first + 1 >= levels {
+        return false;
+    }
+    // Only clampable when `bytes_from` shrinks with level.
+    if bytes_from(first + 1).is_none_or(|next| next >= all) {
+        return false;
+    }
+    (first + 1..levels).any(|level| bytes_from(level).is_some_and(|bytes| bytes <= mapped))
 }
 
 /// The first level a partly mapped placed texture `this` is shown from
@@ -2995,10 +3067,13 @@ fn repack_sparse(budget: u64, used: u64, sparse_holes: u64, block: u64) {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
     let last = LAST.load(Relaxed);
+    // Start defragmenting sparse blocks proactively at 80% (matching `vram::repack_order`)
+    // before VRAM hits the 85% eviction wall and 93% full-card grey refusal cliff.
+    let repack_pct = u128::from(crate::vram::target_percent().min(80));
     if !crate::vram::repack_on()
         || block == 0
         || now < last + 500
-        || u128::from(used) * 100 < u128::from(budget) * 80
+        || u128::from(used) * 100 < u128::from(budget) * repack_pct
         || sparse_holes < 4 * block
         || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
     {
@@ -3025,7 +3100,8 @@ fn repack_sparse(budget: u64, used: u64, sparse_holes: u64, block: u64) {
         copies.push(crate::vram::Movable { at, block: b, bytes: host.bytes, movable });
         true
     });
-    let (chosen, emptied) = crate::vram::repack_order(&copies, &live, block, budget, used, sparse_holes, block);
+    let most = if sparse_holes >= 8 * block { 2 * block } else { block };
+    let (chosen, emptied) = crate::vram::repack_order(&copies, &live, block, budget, used, sparse_holes, most);
     let mut moved = 0u64;
     let mut due: Vec<(u64, u64)> = Vec::new();
     // (Those still there: the table was let go since, `table_parts`.)
@@ -3527,7 +3603,7 @@ pub(crate) fn let_go_idle() {
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
-    const PART: usize = 32_768;
+    const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
@@ -3540,51 +3616,31 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let mut stopped_early = false;
-    let mut last_at = 0usize;
     let began = std::time::Instant::now();
-    let max_evict_per_tick: u64 = if drain { 4096 } else { 2048 };
-    let max_sweep_us: u128 = if drain { 10_000 } else { 8_000 };
+    let max_evict_per_tick: u64 = if drain { 4096 } else { 1024 };
+    let max_sweep_us: u128 = if drain { 10_000 } else { 4_000 };
     let mut look = |at: usize, gives: Option<u64>| {
         if given >= most || went >= max_evict_per_tick || (went > 0 && looked & 31 == 0 && began.elapsed().as_micros() >= max_sweep_us) {
-            stopped_early = true;
             return false;
         }
         looked += 1;
-        last_at = at;
+        if part == PART {
+            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 {
-            return true;
-        }
-        let filled = fills(&r.desc);
-        let written = crate::texture::host_wrote(at);
-        if !filled || written {
-            return true;
-        }
-        let age_due = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
-        // Even below the 85% VRAM line (where `idle_ms` is minutes), reclaim
-        // textures whose title memory is completely unmapped (`Backing::Gone`)
-        // once idle >= 15 s: the title already freed them, they can never be
-        // rendered again, and they count 1:1 against both VRAM and OS commit.
-        let check_gone = !age_due && !drain && crate::vram::title_frees() && crate::host::long_ago(used, 15_000, IDLE_FRAMES);
-        if !age_due && !check_gone {
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             return true;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                std::sync::Arc::strong_count(host) == 1
+                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
-                    && if age_due {
-                        crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    } else {
-                        crate::host::long_ago(r.host.used.load(Relaxed), 15_000, IDLE_FRAMES)
-                            && title_backing(r, host) == crate::vram::Backing::Gone
-                    }
             });
             if idle {
                 // Under the lock: the next use must not find the staging
@@ -3623,10 +3679,6 @@ pub(crate) fn let_go_idle() {
         in_parts(&TEXTURES, &TEXTURES_WANTED, parts, from, part, |at| look(at, None));
     }
     in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &by_age, |c| c.0, |&(at, gives)| look(at, gives));
-    if part == PART {
-        let next = if stopped_early || looked == PART { last_at.saturating_add(1) } else { 0 };
-        FROM.store(next, Relaxed);
-    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -3802,11 +3854,18 @@ impl HostTexture {
     /// An upload of what was read after the asking `read_at` (0: not told)
     /// is in it once submission `after` has run (0: now).
     pub(crate) fn filled_by(&self, read_at: u64, after: u64) {
-        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::atomic::Ordering::{Release, SeqCst};
         // (Not told of while the two are changed.)
         self.read_at.store(0, SeqCst);
         self.after.store(after, SeqCst);
         self.read_at.store(read_at, SeqCst);
+        self.ever_uploaded.store(true, Release);
+    }
+
+    /// Marks this host copy as having received real data (e.g., on-demand tile
+    /// upload or `texstore` prefill).
+    pub(crate) fn mark_uploaded(&self) {
+        self.ever_uploaded.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// What it holds was found to be what title memory holds, read after the
@@ -3843,6 +3902,7 @@ impl HostTexture {
             before: Default::default(),
             read_at: Default::default(),
             after: Default::default(),
+            ever_uploaded: std::sync::atomic::AtomicBool::new(false),
             flags,
             gpu_written: crate::texture::GpuWritten::of(&desc),
             block,
@@ -3879,6 +3939,7 @@ impl HostTexture {
             before: Default::default(),
             read_at: Default::default(),
             after: Default::default(),
+            ever_uploaded: std::sync::atomic::AtomicBool::new(false),
             flags,
             gpu_written: crate::texture::GpuWritten::of(&desc),
             block: None,
@@ -4699,9 +4760,8 @@ fn placed_shard(address: u64) -> usize {
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. In shards as
-/// [`PLACED_TEXTURES`]. Diagnostics-only so release builds do not retain a
-/// second 255k+ entry table forever.
-#[cfg(all(windows, feature = "diagnostics"))]
+/// [`PLACED_TEXTURES`].
+#[cfg(windows)]
 static PLACED_RAW: [std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>>; PLACED_SHARDS] =
     [const { std::sync::Mutex::new(std::collections::BTreeSet::new()) }; PLACED_SHARDS];
 
@@ -4953,7 +5013,6 @@ fn texture_at_locked(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
@@ -4965,7 +5024,6 @@ fn texture_at_locked(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = crate::list::thin::locked(&PLACED_TEXTURES[shard], crate::list::thin::Cost::Placed);
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
-    #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW[shard].lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
@@ -5225,7 +5283,7 @@ mod tests;
 
 #[cfg(all(test, windows))]
 mod partly_levels {
-    use super::first_whole_of;
+    use super::{first_whole_of, has_whole_of};
 
     /// A texture of five levels whose views read 85, 21, 5, 1 and 1 KiB from
     /// each level on (the two smallest share a block).
@@ -5256,6 +5314,20 @@ mod partly_levels {
         assert_eq!(first_whole_of(0, 5, 10 << 10, |_| Some(85 << 10)), 0);
         assert_eq!(first_whole_of(0, 1, 10 << 10, bytes), 0);
         assert_eq!(first_whole_of(0, 5, 10 << 10, |_| None), 0);
+    }
+
+    #[test]
+    fn has_whole_level_requires_at_least_one_complete_mip() {
+        // Full texture or coarse mips mapped: clampable.
+        assert!(has_whole_of(0, 5, 85 << 10, bytes));
+        assert!(has_whole_of(0, 5, 21 << 10, bytes));
+        assert!(has_whole_of(0, 5, 1 << 10, bytes));
+        // Even the coarsest mip (1 KiB) is incomplete: not clampable.
+        assert!(!has_whole_of(0, 5, 512, bytes));
+        // Single-mip or non-shrinking layout: only whole when fully mapped.
+        assert!(!has_whole_of(0, 1, 10 << 10, bytes));
+        assert!(!has_whole_of(0, 5, 10 << 10, |_| Some(85 << 10)));
+        assert!(!has_whole_of(0, 5, 10 << 10, |_| None));
     }
 }
 

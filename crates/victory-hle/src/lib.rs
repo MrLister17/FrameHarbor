@@ -31,8 +31,6 @@ pub mod profiles;
 /// change its quality levels (`victory_loader::settings_hook`).
 #[cfg(windows)]
 pub use title_settings::update_hook as title_settings_update_hook;
-#[cfg(windows)]
-pub use victory_gpu::dedicated_vram_mb;
 
 /// Installs the live Vignette and Depth of Field PostFX hooks on the title
 /// image and wires them to the overlay's live switches (`VICTORY_VIGNETTE`,
@@ -63,6 +61,26 @@ pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (phase, closure);
 }
+
+/// What the title's per-frame camera viewport builder calls first
+/// (`victory_loader::camera_hook`): live FOV override and Free-Cam. Must not unwind.
+#[cfg(windows)]
+pub extern "system" fn title_camera_hook(cam_frame: *mut u8, cam_mgr: usize, viewport: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        title_cheats::camera_point(cam_frame, cam_mgr, viewport);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (cam_frame, cam_mgr, viewport);
+}
+
+/// Publishes the live camera hook install status to the overlay feed after
+/// `victory_loader::camera_hook::apply_asked` runs.
+#[cfg(windows)]
+pub fn sync_camera_hook_state() {
+    #[cfg(target_arch = "x86_64")]
+    title_cheats::sync_camera_hook_state();
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
@@ -87,6 +105,8 @@ pub use victory_gpu::port_descriptors;
 /// Surgical recompilation memory classification & periodic telemetry bridge.
 #[cfg(windows)]
 pub use victory_gpu::recomp_mem;
+/// Event-driven UMA final ranges (streamed chunks and WC-heap write windows).
+pub use victory_gpu::finals;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

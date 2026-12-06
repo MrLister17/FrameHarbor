@@ -736,6 +736,8 @@ mod tests {
         assert_eq!(enabled.remove("VICTORY_FRAMEHARBOR_SCRATCH_MIB").as_deref(), Some("4"));
         assert_eq!(enabled.remove("VICTORY_FRAMEHARBOR_PREFETCH_MIB").as_deref(), Some("128"));
         assert_eq!(enabled.remove("VICTORY_DSTORAGE_WORKERS"), Some(frameharbor_storage_workers(logical_cpus()).to_string()));
+        // Upstream no longer sets this in the stock launcher; Low Memory still does.
+        assert_eq!(enabled.remove("VICTORY_DSTORAGE_PRIORITY").as_deref(), Some("below"));
         assert_eq!(enabled, stock);
     }
 

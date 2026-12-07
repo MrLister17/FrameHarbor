@@ -179,6 +179,13 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // Mods, if this session opted in (`VICTORY_MODS=1`), before the title is
+    // mapped and before any title code runs: what a mod hooks is in place for
+    // the whole run. After `reserve_low_window`, since a mod's `DllMain` may
+    // otherwise allocate where the title's 32-bit graphics heap goes.
+    if execute {
+        crate::mods::load_mods(exe);
+    }
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::fidelityfx::configure_streamline_dir(cfg.streamline_dir.as_deref());
     let mut fsr = fsr_4k::FsrPreset::requested()?;
@@ -377,19 +384,43 @@ pub fn run(
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {
         use crate::prompts::{CodeOffset, HookOffsets, PointerOffset, Style};
+        // The player's keyboard and mouse bindings (`bindings.txt`), read once
+        // before the title runs: the emulated gamepad and the key-cap prompts
+        // both show and use these.
+        victory_core::bindings::install(victory_core::bindings::load());
         let style = match std::env::var("VICTORY_PROMPTS") {
+            Ok(style) if style.eq_ignore_ascii_case("auto") => Some(Style::Auto),
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
             Ok(style) if style.eq_ignore_ascii_case("keyboard") => Some(Style::KeyCaps),
             _ => None,
         };
+        // Seed the initial active input device before the title starts; live
+        // input activity in `gameinput` updates this dynamically mid-game.
+        if victory_core::bindings::enabled() && style == Some(Style::Auto) {
+            victory_core::pad::set_active_device(victory_core::pad::ActiveDevice::KeyboardMouse);
+        }
         // The hook reads addresses that are fixed in this title build only.
         const SUPPORTED: &str =
             "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         if let Some(style) = style {
+            if matches!(style, Style::KeyCaps | Style::Auto) && victory_core::bindings::enabled() {
+                // The keys the player bound each control to, so the prompts
+                // show the keyboard, mouse and pad they actually use.
+                crate::prompts::use_bound_keys(victory_core::bindings::snapshot().prompt_keys());
+            }
             if hash.as_str() == SUPPORTED {
                 let offsets = HookOffsets {
                     movie_address_builder: PointerOffset(0x62f_3388),
                     string_assign: CodeOffset(0xeb_ba60),
+                    create_character_instance: PointerOffset(0x663_4c40),
+                    sprite_dtor: PointerOffset(0x663_7080),
+                    sprite_advance_frame: PointerOffset(0x663_72c8),
+                    sprite_execute_frame0: PointerOffset(0x663_7410),
+                    sprite_def_vtable: PointerOffset(0x663_74b0),
+                    movie_data_def_vtable: PointerOffset(0x663_65e0),
+                    load_task_data_vtable: PointerOffset(0x663_6690),
+                    sprite_goto_frame: CodeOffset(0xb5_7320),
+                    sprite_set_play_state: CodeOffset(0xb5_7270),
                 };
                 // SAFETY: the title image matches these offsets and has not run.
                 match unsafe { crate::prompts::hook::install(&image, offsets, style) } {
@@ -404,6 +435,9 @@ pub fn run(
                 );
             }
         }
+        // Starting screen ("WELCOME TO / ReVIctory") centered logo watcher.
+        // SAFETY: the title image is mapped and stays mapped for the run.
+        unsafe { crate::boot_screen::start(image.base(), &hash) };
         // In-world 3D phone YouTube app (VICTORY_PHONE_YOUTUBE, default on).
         // SAFETY: the title image is mapped and has not started executing yet.
         unsafe { crate::phone_yt::install_if_enabled(image.base(), &hash) };
@@ -416,7 +450,23 @@ pub fn run(
             victory_loader::watchdog::apply_asked(image.base(), size, &hash);
             // Series X with Series S's streaming heap (`VICTORY_TILE_HEAP_MB`).
             victory_loader::memory_budget::apply_asked(image.base(), size);
+            // The title's 16-bit range allocator: hold its lock across the
+            // slot check and refuse the -1 sentinel (`VICTORY_RANGE_ALLOCATOR_FIX`).
+            victory_loader::range_allocator::apply_asked(image.base(), size, &hash);
         }
+    }
+    // The retail build's per-object tint lookup never stops at an empty hash
+    // group slot, so an object left in a view's draw list after its table
+    // entry was removed spins a render worker forever: the freeze when the
+    // house repairs task completes. Its step to the next group goes through
+    // int3 padding that returns when the group has an empty slot (ported from
+    // gamingwithhomie/larp #553, GPL-3.0-or-later); the retail build only,
+    // and `VICTORY_TINT_LOOP_FIX=0` leaves the title alone.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::tint_lookup::apply_asked(image.base(), size, hash.as_str()) };
     }
     // Surgical recompilation (VICTORY_RECOMP=1, or VICTORY_RECOMP_TABLES /
     // VICTORY_RECOMP_RING / VICTORY_RECOMP_READBACK): replaces hot
@@ -592,6 +642,11 @@ pub fn run(
         // (VICTORY_GRAPHICS_MENU, on unless 0).
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::graphics_menu::apply_asked(image.base(), size) };
+        // The pause menu's Exit Game ends the title as its window's close
+        // button does, not with the scripts' load-last-save (build 1.0.2.1;
+        // VICTORY_EXIT_GAME=0 leaves it to the title).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::install_exit_game(image.base(), size) };
         // Force-disable RAGE/ROS telemetry submission, 2 MiB telemetrycache.dat
         // creation/encryption, and Breakpad/Backtrace minidump HTTP uploads
         // (VICTORY_DISABLE_TELEMETRY, on unless 0).
@@ -612,6 +667,18 @@ pub fn run(
         // SAFETY: same as above; per-frame camera frame hook for live FOV & Free-Cam.
         unsafe { victory_loader::camera_hook::apply_asked(image.base(), size, cam_hook as usize) };
         victory_hle::sync_camera_hook_state();
+        // Native 1:1 mouse camera (VICTORY_MOUSE_CAMERA=direct|native|1, with
+        // VICTORY_KBM_GTA=1; off by default): the title's look function adds
+        // raw mouse motion to its camera deltas. Build hash and hook bytes are
+        // checked; a different build is left on the right stick.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, &hash) };
+        // Keyboard driving (VICTORY_KEYBOARD_DRIVING=1) and the free vehicle
+        // camera (VICTORY_VEHICLE_AUTO_CENTER=0); off by default. The seat is
+        // read from the title's entity state, and the auto-center call site's
+        // bytes and the build hash are checked before anything is written.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::vehicle::install_if_asked(image.base(), size, &hash) };
     }
     // The output size, ultrawide aspect-ratio patch, and (when PC FSR/DLSS is
     // not already patching the upscaler) render scale / upscaler picker
@@ -635,8 +702,11 @@ pub fn run(
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
         // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
-        // Opt-in persistent LOD and culling overrides (VICTORY_LOD_SCALE,
-        // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
+        // Opt-in persistent LOD, culling and RAGE 9 overrides
+        // (VICTORY_LOD_SCALE, VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS,
+        // VICTORY_LOW_SHADOWS, VICTORY_SHADOW_CASCADES, VICTORY_SHADOW_DIST,
+        // VICTORY_LOW_VOLUMETRIC, VICTORY_TREE_TESS,
+        // VICTORY_WORLD_DIST_SCALE; each off without it).
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
     }
     // The title's pad effects on a DualSense or DualShock 4
@@ -657,6 +727,12 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+    // NVIDIA Streamline is shut down before the process ends its other threads
+    // (so Streamline's and its NGX plugins' own workers are still alive and none
+    // of their locks was left taken) and before its DLLs are detached: otherwise
+    // a run that used DLSS Frame Generation may null-deref at the process's very
+    // end (`victory_gpu::dlss::shutdown_for_exit`; `VICTORY_DLSS_TEARDOWN=0` off).
+    victory_loader::set_before_dll_teardown(victory_gpu::dlss::shutdown_for_exit);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // Our own dumps beside it: on an unhandled exception, and when the
     // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
@@ -682,6 +758,10 @@ pub fn run(
     // Optional: tell the Discord app on this PC what is being played
     // (`VICTORY_DISCORD_APP_ID`; never fails the run).
     crate::discord::start();
+    // The title is mapped and bound: mods that hook it through the VIctory host
+    // ABI (`victory_on_title_mapped`) are told where it is now, before its code
+    // runs (`mods\` loader and `VICTORY_LOAD_DLLS`).
+    crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

@@ -173,7 +173,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = {
+                let mut done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
                     translate(&self.container, self.mask)
                 };
@@ -188,6 +188,11 @@ impl Shader {
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
+                }
+                if self.mask.is_none()
+                    && let Ok(t) = &mut done
+                {
+                    let _ = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -303,6 +308,7 @@ fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) ->
         Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
         None => crate::shader_cache::host_shader(container)?,
     };
+    crate::hwrt::note_program(container, &host.ray_queries);
 
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
@@ -422,12 +428,25 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs, or hardware ray tracing (`VICTORY_HW_RT=1`, [`crate::hwrt`])
+/// builds the structures. The stand-in for traced light (`crate::ambient`)
+/// stands aside then. Without `VICTORY_HW_RT` this is [`builder_runs`].
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
-/// [`Builder`]).
+/// [`Builder`]). Never with hardware ray tracing, which replaces the
+/// title's builder ([`crate::hwrt::requested`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !*ALLOWED.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            && !crate::hwrt::requested()
+    }) {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,6 +624,16 @@ pub(crate) fn making() -> u64 {
 #[cfg(windows)]
 pub(crate) fn compile_progress() -> (u64, u64, u64) {
     make::progress()
+}
+
+/// Monotonic count of host pipelines that actually required driver compilation
+/// (slow loads/creations >= `VICTORY_PIPELINE_CACHED_MS`), excluding fast
+/// library and driver-cache hits.
+#[cfg(windows)]
+pub(crate) fn fresh_compile_count() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::PATHS[library::LIBRARY_COMPILED][0].load(Relaxed)
+        + library::PATHS[library::FRESH][0].load(Relaxed)
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason

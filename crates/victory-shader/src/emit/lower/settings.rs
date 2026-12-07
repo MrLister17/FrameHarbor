@@ -179,12 +179,20 @@ pub(super) fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::super::shader::view_heap_limit(), super::super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what it
+/// writes for the console's own hardware, and whether heap indices are read as
+/// one value for the wave ([`heap_first_lane`]).
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::super::shader::view_heap_limit(),
+        super::super::shader::raw_views(),
+        host_key(),
+        u32::from(heap_first_lane()),
+    ]
 }
 
+pub(super) static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -268,6 +276,53 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Tells the translator that the host GPU is an AMD adapter, whatever its
+/// generation ([`heap_first_lane`]).
+pub fn set_host_amd(on: bool) {
+    HOST_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU was detected as an AMD adapter (`0x1002`).
+pub fn host_amd() -> bool {
+    HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a heap index without the non-uniform mark is read as one value for
+/// the wave (`WaveReadLaneFirst`) before its handle is made: on by default on
+/// AMD hosts, else off; `VICTORY_HEAP_FIRST_LANE=0|1` overrides.
+///
+/// Why: AMD's Windows driver makes a wrong address from `createHandleFromHeap`
+/// when the index is loaded per lane inside a pixel program's divergent code.
+/// RDNA 2 loses the device some seconds into the world; RX 7000/9000 cards fail
+/// the same way in a few programs and one got past it with this on (measured by
+/// `iceboerg00/larp-amd`). A handle made from a wave-uniform index is right, and
+/// an index without the non-uniform mark is what the console treats as uniform
+/// too, so reading it once for the wave changes nothing a program can observe.
+///
+/// Ported from iceboerg00/larp-amd (`LARP_HEAP_FIRST_LANE`, GPL-3.0-or-later).
+pub fn heap_first_lane() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| {
+        match std::env::var("VICTORY_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+            Some("1") | Some("on") | Some("true") => Some(true),
+            Some("0") | Some("off") | Some("false") => Some(false),
+            _ => None,
+        }
+    });
+    forced.unwrap_or_else(host_amd)
+}
+
+/// [`heap_first_lane`] without the process environment: `1`/`on`/`true` forces
+/// it on, `0`/`off`/`false` off, anything else (or unset) follows `host_amd`.
+/// Pure helper for testing.
+pub fn resolve_heap_first_lane(env: Option<&str>, host_amd: bool) -> bool {
+    match env.map(str::trim) {
+        Some("1") | Some("on") | Some("true") => true,
+        Some("0") | Some("off") | Some("false") => false,
+        _ => host_amd,
+    }
+}
+
 /// Resolves `VICTORY_NVIDIA` (`"1"` = force on, `"0"` = force off, unset /
 /// `"auto"` = follow `detected_nvidia`). Pure helper for testing.
 pub fn parse_nvidia_mode(env: Option<&str>, detected_nvidia: bool) -> bool {
@@ -308,6 +363,9 @@ pub fn host_native_fp16() -> bool {
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(crate) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`float_forms`] alone (the wave code still sees
+    /// [`host_rdna`]), for its thread only.
+    pub(crate) static TEST_FORMS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// The bits of [`super::super::rdna`] that count on this host.
@@ -317,6 +375,35 @@ pub(crate) fn host_rdna() -> u32 {
         return bits;
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::super::rdna_float() } else { 0 }
+}
+
+/// Which of [`super::super::rdna`]'s float forms are written on this host: an
+/// RDNA host's ([`host_rdna`]), else on an NVIDIA host those
+/// `VICTORY_HOST_FLOAT` asks for ([`super::super::host_float`]), else none.
+/// Only the float instructions ask this ([`Lower::max_min`], [`Lower::med3`],
+/// [`Lower::fract`], [`Lower::legacy_mul`]); the wave code and the 16-bit
+/// float shortcut still ask [`host_rdna`] whether the host is RDNA.
+pub(crate) fn float_forms() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_FORMS.get() {
+        return bits;
+    }
+    let rdna = host_rdna();
+    if rdna != 0 {
+        rdna
+    } else if host_nvidia() {
+        super::super::host_float()
+    } else {
+        0
+    }
+}
+
+/// What the cache keys on of the host's float forms: an RDNA host's bits as
+/// before, NVIDIA's [`super::super::host_float`] bits above them (0 when off,
+/// so a cache made without them still serves).
+pub(crate) fn host_key() -> u32 {
+    let rdna = host_rdna();
+    if rdna != 0 { rdna } else { float_forms() << 8 }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -454,3 +541,27 @@ pub(crate) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
 }
 
 
+
+#[cfg(test)]
+mod heap_first_lane_tests {
+    use super::resolve_heap_first_lane;
+
+    /// The switch forces the workaround either way; unset (or anything that is
+    /// neither on nor off) follows the host: AMD reads the index for the wave,
+    /// everyone else does not.
+    #[test]
+    fn the_switch_or_the_host_decides() {
+        let asked = |env, amd| resolve_heap_first_lane(env, amd);
+        assert!(asked(Some("1"), false));
+        assert!(asked(Some("on"), false));
+        assert!(asked(Some("true"), false));
+        assert!(!asked(Some("0"), true));
+        assert!(!asked(Some("off"), true));
+        assert!(!asked(Some("false"), true));
+        assert!(asked(None, true));
+        assert!(!asked(None, false));
+        assert!(asked(Some("auto"), true), "an unknown value follows the host");
+        assert!(!asked(Some("auto"), false));
+        assert!(asked(Some(" 1 "), false), "the value is trimmed");
+    }
+}

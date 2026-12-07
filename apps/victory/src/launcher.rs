@@ -4,11 +4,15 @@
 //! each of these is this same executable with the arguments
 //! `scripts/play.ps1` gives it.
 
+mod achievements;
 mod agility;
 mod choices;
 mod last_run;
+mod overrides;
 mod pagefile;
 mod profile_dialog;
+mod shader_pack;
+mod support;
 mod window;
 
 use std::collections::BTreeMap;
@@ -794,6 +798,18 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
+    // The adapter the run will use, as the top bar reports it: a card this
+    // build cannot drive is named before anything is built or started, where
+    // the game would otherwise die at its first pipeline with nothing said.
+    if let Some(refused) = support::unsupported(selected_gpu(&c.adapter).as_ref()) {
+        BUSY.store(false, Ordering::Release);
+        let message = refused.message();
+        tracing::warn!("{message}");
+        eprintln!("{message}");
+        window::status(window, &message);
+        window::say(window, &message);
+        return;
+    }
     CANCELLED.store(false, Ordering::Release);
     let target = window as usize;
     let prep_steps = jobs.iter().filter(|j| **j != Job::Play).count();
@@ -844,6 +860,13 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
     let here = here();
     let log_path = home.join("logs").join("launcher-output.txt");
     if job == Job::Play {
+        // First-play action: cache official achievement names & icons into
+        // `%LOCALAPPDATA%\revictory` once before hiding the launcher (non-fatal
+        // when offline; instant no-op on every subsequent launch).
+        achievements::sync_if_needed(&home, &log_path, window);
+        if CANCELLED.load(Ordering::Acquire) {
+            return Ok(CANCELLED_CODE);
+        }
         window::hide(window);
         // A run asked to start again is a new run: a new stamp (its own play
         // log) and the settings the game's menu saved meanwhile (`overlay.txt`)
@@ -1070,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_cache_status_and_progress_lines() {
+    fn frameharbor_parses_cache_status_and_progress_lines() {
         assert_eq!(
             parse_cache_status("CACHE_STATUS shaders_fresh=0 shaders_any=0 shaders_count=0 used_total=0 used_missing=0 known_total=0 known_missing=0 fp=abc"),
             Some(CacheHealth::Cold)
@@ -1083,17 +1106,24 @@ mod tests {
         assert!(stale.needs_shaders() && stale.needs_warm());
 
         let warm = parse_cache_status(
-            "CACHE_STATUS shaders_fresh=1 shaders_any=1 shaders_count=15000 used_total=2100 used_missing=0 known_total=84000 known_missing=81900 fp=abc",
+            "CACHE_STATUS shaders_fresh=1 shaders_any=1 shaders_count=15000 used_total=2100 used_missing=0 known_total=84000 known_missing=0 fp=abc",
         )
         .unwrap();
         assert!(matches!(warm, CacheHealth::Warm(_)));
         assert!(!warm.needs_shaders() && !warm.needs_warm());
 
+        let partial = parse_cache_status(
+            "CACHE_STATUS shaders_fresh=1 shaders_any=1 shaders_count=15000 used_total=2100 used_missing=0 known_total=84000 known_missing=81900 fp=abc",
+        )
+        .unwrap();
+        assert!(matches!(partial, CacheHealth::Warm(_)));
+        assert!(!partial.needs_shaders() && !partial.needs_warm());
+
         let p = parse_progress("PROGRESS shaders 18 42 14200 12", Job::Shaders, 1, 2).unwrap();
         assert_eq!((p.step, p.steps, p.done, p.total), (1, 2, 18, 42));
         assert!(p.detail.contains("14,200") && p.detail.contains("18 / 42") && p.detail.contains("12s"));
 
-        let w = parse_progress("PROGRESS warm 1280 2000 420 860 75", Job::Warm, 2, 2).unwrap();
+        let w = parse_progress("PROGRESS warm 1280 2000 420 860 75", Job::WarmAll, 2, 2).unwrap();
         assert_eq!((w.done, w.total), (1280, 2000));
         assert!(w.detail.contains("1,280 / 2,000") && w.detail.contains("420 cached") && w.detail.contains("1m 15s"));
     }

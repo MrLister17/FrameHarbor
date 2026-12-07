@@ -335,7 +335,7 @@ impl<'a> Lower<'a> {
     pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::super::rdna::MAX_MIN != 0 {
+        if float_forms() & super::super::rdna::MAX_MIN != 0 {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -601,13 +601,81 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
+    /// Whether a native 16-bit `half` value is NaN, tested in 16-bit integer
+    /// arithmetic.
+    pub(super) fn is_nan_f16(&mut self, h: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.i16_ty();
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let mask = self.s.m.int_const(i16t, 0x7FFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.int_const(i16t, 0x7C00);
+        self.s.m.cmp(c, pred::IUGT, abs, inf)
+    }
+
+    /// Decodes IEEE-754 binary16 bits into `f32` for constant ordering checks.
+    pub(super) fn f16_bits_to_f32(bits: u16) -> f32 {
+        let sign = u32::from(bits >> 15) << 31;
+        let exp = (bits >> 10) & 0x1F;
+        let mant = bits & 0x3FF;
+        let f32_bits = match exp {
+            0 if mant == 0 => sign,
+            0 => {
+                let mut m = u32::from(mant);
+                let mut e = 127 - 14;
+                while (m & 0x400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x3FF) << 13)
+            }
+            0x1F => sign | (0xFF << 23) | (u32::from(mant) << 13),
+            _ => sign | ((u32::from(exp) + 112) << 23) | (u32::from(mant) << 13),
+        };
+        f32::from_bits(f32_bits)
+    }
+
+    /// Native 16-bit `half` median of three (`v_med3_f16`).
+    pub(super) fn med3_f16(&mut self, a: V, b: V, third: V) -> V {
+        let c = self.cur;
+        if host_rdna() & super::super::rdna::MED3 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.half_k(x).map(Self::f16_bits_to_f32));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, p, q, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+                && x != y
+            {
+                let (low, high) = if x < y { (p, q) } else { (q, p) };
+                let t = self.binary_f16(35, v, low);
+                return self.binary_f16(36, t, high);
+            }
+        }
+        let lo = self.binary_f16(36, a, b);
+        let hi = self.binary_f16(35, a, b);
+        let t = self.binary_f16(36, hi, third);
+        let median = self.binary_f16(35, lo, t);
+        let least = self.binary_f16(36, lo, third);
+        let nan_a = self.is_nan_f16(a);
+        let nan_b = self.is_nan_f16(b);
+        let nan_3 = self.is_nan_f16(third);
+        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
+        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
+        self.s.m.select(c, nan, least, median)
+    }
+
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     pub(super) fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
         // Between two constants in order: the lower one for a NaN either way.
-        if host_rdna() & super::super::rdna::MED3 != 0 {
+        if float_forms() & super::super::rdna::MED3 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -647,7 +715,7 @@ impl<'a> Lower<'a> {
     pub(super) fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
-        if host_rdna() & super::super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
+        if float_forms() & super::super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
             return r;
         }
         let limit = self.s.m.f32(threshold.to_bits());
@@ -704,7 +772,8 @@ impl<'a> Lower<'a> {
         if form == LegacyMul::Plain {
             return self.s.m.bin_flags(c, Bin::Mul, a, b, fm);
         }
-        if host_rdna() & super::super::rdna::LEGACY != 0 {
+        let bits = float_forms();
+        if bits & super::super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
@@ -712,7 +781,14 @@ impl<'a> Lower<'a> {
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            // With the hardware's zero kept (`ZERO_SIGN`, NVIDIA's forms,
+            // `VICTORY_HOST_FLOAT`): +0 exactly where a factor is 0, asked of
+            // the factors and not of the product (a product of two numbers
+            // that are not 0 may round to -0, and stays -0 as on the console);
+            // so no plain product of two finite factors (0 times -1 is -0).
+            // A value times itself is never -0. (Lesloo/longroad 630bdb4.)
+            let exact = form == LegacyMul::Exact && bits & super::super::rdna::ZERO_SIGN != 0;
+            if a == b || !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
                 if fm != 0 {
                     self.s.m.set_flags(m, fm);
                 }
@@ -738,8 +814,10 @@ impl<'a> Lower<'a> {
                 return r;
             }
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ if form == LegacyMul::Or => {
                     // Each factor's test is its own (shared by the products
                     // it is in), the two joined in the lanes' mask.
@@ -924,6 +1002,14 @@ impl<'a> Lower<'a> {
         if let Some(base) = self.wave_base() {
             return self.s.m.bin(e, Bin::Add, base, lane);
         }
+        if self
+            .s
+            .threads
+            .is_some_and(|t| t.iter().product::<u32>() <= self.s.wave_size.unwrap_or(32))
+        {
+            self.s.flags |= flags::WAVE_OPS;
+            return lane;
+        }
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
         let wave = self.s.wave_size.unwrap_or(32);
@@ -956,6 +1042,7 @@ impl<'a> Lower<'a> {
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.exchange_dirty = None;
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
@@ -979,7 +1066,11 @@ impl<'a> Lower<'a> {
             return (lo, hi);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let bank = if self.exchange_banks { self.exchange_next } else { 0 };
+        if self.exchange_dirty == Some(bank) {
+            self.group_sync(at);
+        }
+        let pair = self.exchange_pair_bank(slot, bank);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -994,27 +1085,51 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        // With two banks (`exchange_banks`), the other bank handles the next exchange;
+        // barrier 1 of that next exchange ensures every thread finished reading `bank`
+        // before `bank` is ever written again.
+        if self.exchange_banks {
+            self.exchange_dirty = Some(bank);
+            self.exchange_next = bank ^ 2;
+        } else {
+            self.group_sync(at);
+        }
         (lo, hi)
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// block): a group of several console waves has two (or four with two banks) for each.
     pub(super) fn exchange_pair(&mut self, slot: u32) -> V {
-        if let Some(v) = self.pair {
+        self.exchange_pair_bank(slot, 0)
+    }
+
+    pub(super) fn exchange_pair_bank(&mut self, slot: u32, bank: u32) -> V {
+        if bank != 0
+            && let Some(v) = self.pair_alt
+        {
             return v;
         }
-        let e = self.s.entry;
-        let thread = self.console_thread();
-        let six = self.s.m.i32(6);
-        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
-        let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
-        self.pair = Some(v);
-        v
+        let base = if let Some(v) = self.pair {
+            v
+        } else {
+            let e = self.s.entry;
+            let thread = self.console_thread();
+            let six = self.s.m.i32(6);
+            let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+            let shift = self.s.m.i32(if self.exchange_banks { 2 } else { 1 });
+            let scaled = self.s.m.bin(e, Bin::Shl, wave, shift);
+            let base = self.s.m.i32(slot);
+            let v = self.s.m.bin(e, Bin::Add, base, scaled);
+            self.pair = Some(v);
+            v
+        };
+        if bank == 0 {
+            return base;
+        }
+        let two = self.s.m.i32(2);
+        let alt = self.s.m.bin(self.s.entry, Bin::Add, base, two);
+        self.pair_alt = Some(alt);
+        alt
     }
 
     /// The console's decision of the branch closing IR block `b`, which the wave takes

@@ -26,6 +26,12 @@
 //! right after. Objects named (pipelines, resources) must live until the list
 //! has run; a recording the title resets or releases without submitting it is
 //! not run any further.
+//!
+//! `VICTORY_THIN_THREADS=<n>` starts `n` translating threads (1 to 32). Unset,
+//! [`default_threads`] scales them to the machine: the logical processors it
+//! has (`std::thread::available_parallelism`) less the two left to the title
+//! and to the thread that submits lists, and never fewer than one or more
+//! than 32. A switch value overrides that exactly, as before.
 
 use super::*;
 use std::collections::VecDeque;
@@ -217,7 +223,16 @@ static AHEAD_WORK: Condvar = Condvar::new();
 fn ahead_hand(recording: &Arc<Recording>, seq: u64, words: Vec<u64>) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        let threads = std::env::var("VICTORY_THIN_FOLLOW_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize).clamp(1, 32);
+        let default = if std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) >= 16 {
+            8usize
+        } else {
+            4usize
+        };
+        let threads = std::env::var("VICTORY_THIN_FOLLOW_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+            .clamp(1, 32);
         for i in 0..threads {
             if let Err(e) = std::thread::Builder::new().name(format!("victory-ahead-{i}")).spawn(ahead_worker) {
                 tracing::warn!(%e, "a thread reading lists ahead was not made");
@@ -278,7 +293,7 @@ impl Recording {
                     if check && seq > 0 && ahead.marks.len() < 4096 {
                         ahead.marks.push_back((seq, ahead.shadow.digest()));
                     }
-                    if split && seq > self.taken.load(Relaxed) && self.kind == 0 {
+                    if split && seq > self.taken.load(Relaxed) && matches!(self.kind, 0 | 2) {
                         let taken = self.taken.load(Relaxed);
                         while ahead.snaps.front().is_some_and(|s| s.0 < taken) || ahead.snaps.len() >= 256 {
                             ahead.snaps.pop_front();
@@ -508,6 +523,93 @@ pub(crate) fn translate_here(on: bool) {
     TRANSLATOR.set(on);
 }
 
+/// Release-mode per-phase translation breakdown (nanoseconds across all
+/// translating threads, accumulated thread-locally and flushed once per chunk).
+pub(crate) mod phase {
+    pub(crate) const OPS_OTHER: usize = 0;
+    pub(crate) const TABLES_CBV: usize = 1;
+    pub(crate) const TABLES_DIRECT: usize = 2;
+    pub(crate) const TABLES_FRESH: usize = 3;
+    pub(crate) const BIND_REST: usize = 4;
+    pub(crate) const DRAW_EXEC: usize = 5;
+    pub(crate) const COUNT: usize = 6;
+}
+
+static PHASE_NS: [AtomicU64; phase::COUNT] = [const { AtomicU64::new(0) }; phase::COUNT];
+
+std::thread_local! {
+    static LOCAL_PHASE_NS: std::cell::Cell<[u64; phase::COUNT]> =
+        const { std::cell::Cell::new([0; phase::COUNT]) };
+}
+
+/// Adds `ns` nanoseconds to phase `slot` on the current translating thread.
+#[inline]
+pub(crate) fn add_phase_ns(slot: usize, ns: u64) {
+    if !TRANSLATOR.get() || ns == 0 {
+        return;
+    }
+    LOCAL_PHASE_NS.with(|c| {
+        let mut a = c.get();
+        a[slot] = a[slot].wrapping_add(ns);
+        c.set(a);
+    });
+}
+
+fn flush_chunk_phases(chunk_ns: u64, work_ns: u64) {
+    LOCAL_PHASE_NS.with(|c| {
+        let mut a = c.get();
+        let bind_sum = a[phase::TABLES_CBV]
+            .saturating_add(a[phase::TABLES_DIRECT])
+            .saturating_add(a[phase::TABLES_FRESH])
+            .saturating_add(a[phase::BIND_REST]);
+        a[phase::OPS_OTHER] = a[phase::OPS_OTHER].wrapping_add(chunk_ns.saturating_sub(work_ns));
+        a[phase::DRAW_EXEC] = a[phase::DRAW_EXEC].wrapping_add(work_ns.saturating_sub(bind_sum));
+        for (dst, val) in PHASE_NS.iter().zip(a) {
+            if val != 0 {
+                dst.fetch_add(val, Relaxed);
+            }
+        }
+        c.set([0; phase::COUNT]);
+    });
+}
+
+/// Where a take of a heap's queue of textures picked by index was spared by
+/// its marks ([`queue_not_taken`]): what the place would have changed in it
+/// (`crate::descriptor::host`, `VICTORY_QUEUE_MARKS`).
+pub(crate) mod queue_site {
+    /// A table read of a slot the queue does not hold.
+    pub(crate) const TABLE: usize = 0;
+    /// A slot's record that leaves a slot the queue does not hold, or keeps
+    /// one it holds (`seen`).
+    pub(crate) const WRITE: usize = 1;
+    /// The pass asking for the slots held back when none are.
+    pub(crate) const ROOM: usize = 2;
+    pub(crate) const COUNT: usize = 3;
+}
+
+/// Since the last line: takes of the queue's lock its marks spared, by place.
+static QUEUE_NOT_TAKEN: [AtomicU64; queue_site::COUNT] = [const { AtomicU64::new(0) }; queue_site::COUNT];
+
+/// A take of a heap's queue of textures picked by index that its marks spared
+/// (`VICTORY_QUEUE_MARKS`), at place `site` ([`queue_site`]): counted by the
+/// thread in batches (these happen hundreds of thousands of times in five
+/// seconds, on many threads at once).
+pub(crate) fn queue_not_taken(site: usize) {
+    const BATCH: u32 = 64;
+    thread_local! {
+        static NOT_TAKEN: std::cell::Cell<[u32; queue_site::COUNT]> = const { std::cell::Cell::new([0; queue_site::COUNT]) };
+    }
+    NOT_TAKEN.with(|n| {
+        let mut counts = n.get();
+        counts[site] += 1;
+        if counts[site] >= BATCH {
+            QUEUE_NOT_TAKEN[site].fetch_add(u64::from(counts[site]), Relaxed);
+            counts[site] = 0;
+        }
+        n.set(counts);
+    });
+}
+
 /// The costs' part of the line, per frame.
 fn costs_line(frames: f64) -> String {
     const NAMES: [&str; 11] = [
@@ -536,6 +638,11 @@ fn costs_line(frames: f64) -> String {
             most as f64 / 1000.0
         ));
     }
+    let not_taken: u64 = QUEUE_NOT_TAKEN.iter().map(|n| n.swap(0, Relaxed)).sum();
+    out.push_str(&format!(
+        ", texture queue locks not taken {:.1} a frame (VICTORY_QUEUE_MARKS)",
+        not_taken as f64 / frames
+    ));
     out
 }
 static WORK: Condvar = Condvar::new();
@@ -670,18 +777,40 @@ static LONG_LISTS: AtomicU64 = AtomicU64::new(0);
 const DEEP: u64 = 4;
 /// Pieces queued behind a translating thread from which a second takes
 /// some (`VICTORY_THIN_SPLIT`).
-const SPLIT_MIN: u64 = 8;
+const SPLIT_MIN: u64 = 4;
 /// Since the last line: recordings split, pieces moved to second threads,
 /// second parts begun with a state not the title's, splits not made for
 /// want of where to begin.
 static SPLITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// How many queued pieces past the current one a recording keeps before
+/// splitting the remainder onto a child recording. Divides evenly across
+/// `max_parts - part` (floored at `SPLIT_MIN`, capped at `left / 2`) so long
+/// lists split into balanced pieces instead of leaving part 0 with half the
+/// entire list.
+#[inline]
+fn split_keep(left: u64, part: u32, max_parts: u32) -> u64 {
+    let remaining_parts = u64::from(max_parts.saturating_sub(part)).max(2);
+    (left / remaining_parts).max(SPLIT_MIN).min(left / 2)
+}
+
 /// The most parts a recording is split into (`VICTORY_THIN_SPLIT_PARTS`,
-/// 4; each later part can be split again while it has [`SPLIT_MIN`]
-/// pieces behind its thread).
+/// default 8 on >= 16-thread CPUs else 4; each later part can be split again
+/// while it has [`SPLIT_MIN`] pieces behind its thread).
 fn split_parts() -> u32 {
     static PARTS: OnceLock<u32> = OnceLock::new();
-    *PARTS.get_or_init(|| std::env::var("VICTORY_THIN_SPLIT_PARTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4u32).clamp(2, 16))
+    *PARTS.get_or_init(|| {
+        let default = if std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) >= 16 {
+            8u32
+        } else {
+            4u32
+        };
+        std::env::var("VICTORY_THIN_SPLIT_PARTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default)
+            .clamp(2, 16)
+    })
 }
 const LONG_LIST_US: u64 = 8_000;
 /// Since the last line: submitted recordings that waited for a thread
@@ -851,7 +980,7 @@ impl Recording {
         // follows what the title set.)
         let Some(root) = self.root() else { return };
         let seq = seq + self.base.load(Relaxed);
-        let target = seq + 1 + left / 2;
+        let target = seq + 1 + split_keep(left, part, split_parts());
         let snap = {
             let ahead = held(&root.ahead);
             ahead
@@ -968,7 +1097,6 @@ impl Recording {
             let (chunk, back, seq, left) = {
                 let mut inner = held(&self.inner);
                 if self.submitted_at.load(Relaxed) == 0
-                    && self.calls.load(Relaxed) < 512
                     && URGENT_LEN.load(Relaxed) > 0
                     && !inner.chunks.is_empty()
                 {
@@ -1009,7 +1137,7 @@ impl Recording {
                 self.check(seq, back);
             }
             #[cfg(windows)]
-            if left >= SPLIT_MIN && crate::live::THIN_SPLIT.get() && self.kind == 0 {
+            if left >= SPLIT_MIN && crate::live::THIN_SPLIT.get() && matches!(self.kind, 0 | 2) {
                 self.split(seq, left);
             }
             let began = std::time::Instant::now();
@@ -1017,10 +1145,14 @@ impl Recording {
                 self.began.store(micros_now(), Relaxed);
             }
             let waited = WAITED.get();
-            let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed, work, work_ns) = translate(back, &chunk, || self.abandoned.load(Acquire));
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
-            let us = began.elapsed().as_micros() as u64;
+            let elapsed_ns = began.elapsed().as_nanos() as u64;
+            if TRANSLATOR.get() {
+                flush_chunk_phases(elapsed_ns, work_ns);
+            }
+            let us = elapsed_ns / 1000;
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(us, Relaxed);
             self.busy.fetch_add(us, Relaxed);
@@ -1148,8 +1280,39 @@ fn back_list(kind: u32) -> This {
     Box::into_raw(super::boxed_lazy(kind)).cast_const().cast()
 }
 
+/// The fewest translating threads there are, even on a machine that cannot
+/// spare one.
+const MIN_THREADS: usize = 1;
+
+/// The most translating threads there are, also with `VICTORY_THIN_THREADS`
+/// set higher (the cap it had before it was scaled to the machine).
+const MAX_THREADS: usize = 32;
+
+/// How many translating threads to start when `VICTORY_THIN_THREADS` is unset,
+/// on a machine with `cpus` logical processors.
+///
+/// The title records and submits lists on its own threads, so two processors
+/// are left to it: `cpus - 2`, at least one and at most 32. A machine with 6
+/// processors gets 4, one with 8 gets 6, and one with 32 gets 30.
+pub fn default_threads(cpus: usize) -> usize {
+    cpus.saturating_sub(2).clamp(MIN_THREADS, MAX_THREADS)
+}
+
+/// [`default_threads`] for this machine, or `VICTORY_THIN_THREADS` if it is
+/// set: a value that does not parse leaves the default, and any value is
+/// clamped to one to 32 as before.
+fn threads_for(setting: Option<&str>, cpus: usize) -> usize {
+    match setting.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.clamp(MIN_THREADS, MAX_THREADS),
+        None => default_threads(cpus),
+    }
+}
+
 fn start() {
-    let requested = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let requested = threads_for(
+        std::env::var("VICTORY_THIN_THREADS").ok().as_deref(),
+        std::thread::available_parallelism().map_or(8, |n| n.get()),
+    );
     let threads = match crate::cores::list_other_cpus() {
         Some(cap) if requested > cap => {
             tracing::info!(requested, cap, "capping list translators to non-fast CPU set count (VICTORY_LIST_OTHER=1)");
@@ -1317,6 +1480,18 @@ pub(crate) fn line(frames: f64) {
         crate::bigalloc::KEPT_COUNTS[2].load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[3].load(Relaxed)
     );
+    let phases = PHASE_NS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / 1_000_000.0 / frames);
+    if phases.iter().copied().sum::<f64>() >= 0.05 {
+        tracing::info!(
+            "thin breakdown per frame (all threads): ops_other {:.1}ms, tables_cbv {:.1}ms, tables_direct {:.1}ms, tables_fresh {:.1}ms, bind_rest {:.1}ms, draw_exec {:.1}ms",
+            phases[phase::OPS_OTHER],
+            phases[phase::TABLES_CBV],
+            phases[phase::TABLES_DIRECT],
+            phases[phase::TABLES_FRESH],
+            phases[phase::BIND_REST],
+            phases[phase::DRAW_EXEC],
+        );
+    }
 }
 
 #[inline]
@@ -1472,6 +1647,23 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// Work of ours (`super::external`), boxed.
+const EXTERNAL: u64 = after(17);
+
+/// Writes down work of ours at this place of a title list's stream
+/// ([`super::external`]); gives it back if the list is not written down.
+#[cfg(windows)]
+pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {
+    if !wanted() || !on() {
+        return Err(work);
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return Err(work);
+    }
+    front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+    Ok(())
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1691,10 +1883,12 @@ extern "system" fn copy_texture_region_x(
 }
 
 /// Makes the calls of a stream on `list`: how many, whether the last one
-/// closed it, and how many of them drew or dispatched. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64) {
-    let (mut i, mut calls, mut closed, mut work) = (0, 0, false, 0);
+/// closed it, how many of them drew or dispatched, and nanoseconds spent in
+/// those work ops. Once `left` says so only what must not be lost is done.
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64, u64) {
+    let (mut i, mut calls, mut closed, mut work, mut work_ns) = (0, 0, false, 0, 0u64);
     let mut skip = left();
+    let measure = TRANSLATOR.get();
     #[cfg(windows)]
     let mut state_hold = super::StateHold::acquire(list);
     while i < stream.len() {
@@ -1713,11 +1907,26 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             held(uploads).push(block);
             continue;
         }
+        #[cfg(windows)]
+        if op == EXTERNAL {
+            // SAFETY: made by `put_external`, named once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
+            // (A recording let go of drops it unrun.)
+            if !skip {
+                super::run_external(list, work);
+            }
+            continue;
+        }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        work += u64::from(WORK_OPS.contains(&op));
+        let is_work = WORK_OPS.contains(&op);
+        work += u64::from(is_work);
+        let work_t0 = (measure && is_work).then(std::time::Instant::now);
         if run_plain(op, list, w) {
+            if let Some(t0) = work_t0 {
+                work_ns = work_ns.wrapping_add(t0.elapsed().as_nanos() as u64);
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -1809,8 +2018,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             }
             _ => {}
         }
+        if let Some(t0) = work_t0 {
+            work_ns = work_ns.wrapping_add(t0.elapsed().as_nanos() as u64);
+        }
     }
-    (calls, closed, work)
+    (calls, closed, work, work_ns)
 }
 
 /// The calls that draw or dispatch ([`translate`]'s count of them).
@@ -1899,6 +2111,90 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_THIN_THREADS` unset: two logical processors are left to the
+    /// title and the thread that submits lists, whatever the machine has.
+    #[test]
+    fn the_default_threads_leave_the_title_its_processors() {
+        assert_eq!(default_threads(4), 2);
+        assert_eq!(default_threads(6), 4);
+        assert_eq!(default_threads(8), 6);
+        assert_eq!(default_threads(12), 10);
+        assert_eq!(default_threads(16), 14);
+        assert_eq!(default_threads(32), 30);
+    }
+
+    /// The default never asks for no thread at all (a machine with fewer
+    /// processors than the rule leaves two) and never goes over the 32 the
+    /// switch was capped at before.
+    #[test]
+    fn the_default_threads_stay_between_one_and_thirty_two() {
+        for cpus in 0..=256 {
+            let n = default_threads(cpus);
+            assert!((1..=32).contains(&n), "{cpus} processors gave {n}");
+        }
+        assert_eq!(default_threads(0), 1);
+        assert_eq!(default_threads(1), 1);
+        assert_eq!(default_threads(2), 1);
+        assert_eq!(default_threads(3), 1);
+        assert_eq!(default_threads(64), 32);
+        assert_eq!(default_threads(usize::MAX), 32);
+    }
+
+    /// A set `VICTORY_THIN_THREADS` still decides by itself: trimmed, clamped
+    /// to one to 32, and a value that is not a number leaves the default.
+    #[test]
+    fn the_switch_overrides_the_default() {
+        assert_eq!(threads_for(Some("3"), 32), 3);
+        assert_eq!(threads_for(Some(" 10 "), 32), 10);
+        assert_eq!(threads_for(Some("0"), 32), 1);
+        assert_eq!(threads_for(Some("64"), 32), 32);
+        assert_eq!(threads_for(Some("many"), 32), default_threads(32));
+        assert_eq!(threads_for(None, 6), default_threads(6));
+    }
+
+    /// Work of ours written down in a stream (`EXTERNAL`, the hardware
+    /// ray-tracing structure operations) is taken out of it once: run on the
+    /// list the stream is translated on, or dropped unrun when the recording
+    /// was let go of (or there is no host list). (After VIctory-NVIDIA.)
+    #[cfg(windows)]
+    #[test]
+    fn external_work_is_taken_out_once() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::Relaxed;
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let make = || -> super::super::External {
+            let guard = Counted(dropped.clone());
+            let ran = ran.clone();
+            Box::new(move |_| {
+                let _kept = &guard;
+                ran.fetch_add(1, Relaxed);
+                true
+            })
+        };
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let s = std::mem::take(&mut f.words);
+        // (Let go of: nothing runs, both are dropped.)
+        assert_eq!(super::translate(std::ptr::null(), &s, || true), (3, false, 0, 0));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
+        // Not let go of, but without a host list behind it: dropped unrun.
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let s = std::mem::take(&mut f.words);
+        assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false, 0, 0));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
+        f.recording = None;
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
@@ -2054,5 +2350,18 @@ mod tests {
             f2.fetch_add(10, Relaxed);
         });
         assert_eq!(fired.load(Relaxed), 11);
+    }
+
+    #[test]
+    fn split_keep_balances_parts_for_long_lists() {
+        // 70 queued pieces across 8 parts: part 0 keeps ~8 instead of 35.
+        assert_eq!(split_keep(70, 0, 8), 8);
+        assert_eq!(split_keep(61, 1, 8), 8);
+        assert_eq!(split_keep(52, 2, 8), 8);
+        assert_eq!(split_keep(16, 6, 8), 8);
+        // Smaller queues still split cleanly in half without dropping below SPLIT_MIN when room exists.
+        assert_eq!(split_keep(10, 0, 8), 4);
+        assert_eq!(split_keep(6, 0, 8), 3);
+        assert_eq!(split_keep(4, 0, 8), 2);
     }
 }

@@ -193,6 +193,14 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// Whether this graphics pipeline is a depth-tested world-geometry,
+    /// depth-only, or shadow-map pass (depth test enabled with a real
+    /// depth-stencil format), safe to compile asynchronously on workers
+    /// while keeping lighting, sky, LUT, and compute passes synchronous.
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///
@@ -570,6 +578,9 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
                             || slot == victory_shader::emit::SLOT_MEMORY_VAS
+                            // (a hardware ray-tracing structure, `VICTORY_HW_RT`)
+                            || (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                                .contains(&slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -645,7 +656,7 @@ impl HostPipeline {
         let any_stores = bound.iter().any(|s| s.translated().stores);
         let is_bake = bound
             .iter()
-            .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+            .any(|s| crate::draw::DECORATION_BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
         let has_probe = bound.iter().any(|s| s.shader.probe.is_some());
         let needs_view_heap = bound
             .iter()

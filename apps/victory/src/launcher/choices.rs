@@ -15,7 +15,7 @@ const BASE: Set = &[
 ];
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
 const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
-const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
+const RAY_TRACING: Set = &[("VICTORY_HW_RT", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
@@ -32,7 +32,6 @@ const FAST: Set = &[
     ("VICTORY_UP_QUEUE", "1"),
     ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),
-    ("VICTORY_THIN_THREADS", "12"),
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_GPU_ONLY", "1"),
     ("VICTORY_ASYNC_ALIAS", "1"),
@@ -132,7 +131,8 @@ pub(super) struct Choices {
     pub framegen: bool,
     /// Frame generation by FSR 3.1 where FSR 4's is offered too.
     pub framegen_3: bool,
-    /// NVIDIA DLSS Frame Generation multiplier: `0` = AMD FSR FG, `2`/`3`/`4` = DLSS FG 2x/3x/4x.
+    /// NVIDIA DLSS Frame Generation multiplier: `0` = AMD FSR FG, `2`..`6` = DLSS FG 2x..6x
+    /// (Multi Frame Gen above 2x needs an RTX 50; the runtime clamps to the card's maximum).
     pub dlss_fg: u8,
     /// Milliseconds, as `VICTORY_FRAME_INTERVAL_MS` takes them.
     pub cap: String,
@@ -159,17 +159,25 @@ pub(super) struct Choices {
     /// Index of [`THREAD_PROFILES`] (`VICTORY_THIN_THREADS` / `VICTORY_WIDE_THREADS`).
     pub threads: usize,
     pub log: bool,
+    /// Include extra stats, GPU timings, memory breakdown, and >50ms stutter
+    /// spike diagnostics in the run log (`VICTORY_STATS_LOG=1`, `VICTORY_MEM_BREAKDOWN=1`).
+    pub log_stats: bool,
     /// Skip only the game's 4K startup intro movie (leaves in-game cutscenes intact).
     pub skip_intro: bool,
     /// Shaders translated and used pipelines warmed before each start.
     pub prepare: bool,
     /// Index of [`PROMPT_STYLES`] (`VICTORY_PROMPTS`: Xbox default, PlayStation, or Keyboard).
     pub prompts: usize,
+    /// Full PC keyboard & mouse controls (`VICTORY_KBM_GTA=1`, direct 1:1 raw mouse camera,
+    /// keyboard driving W/S + Shift/Ctrl + LMB/RMB, and GTA V PC `auto` vehicle camera).
+    pub kbm: bool,
     /// Enable the custom in-game phone YouTube app (`VICTORY_PHONE_YOUTUBE=1`, off by default).
     pub phone_youtube: bool,
     /// Active save profile name (`""` = built-in `"Default"` profile backed by
     /// the existing `<data>/<TitleId>/saves` folder).
     pub save_profile: String,
+    /// Whether the first-launch optimized shader pack prompt has already been shown.
+    pub shader_pack_prompted: bool,
     /// `NAME=value` settings with `;` between them, over all others.
     pub extra: String,
 }
@@ -212,26 +220,31 @@ pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
     ("max", "Max"),
 ];
 /// Saved keys and display labels for the in-game button prompt icons (`VICTORY_PROMPTS`).
-pub(super) const PROMPT_STYLES: [(&str, &str); 3] = [
-    ("", "Xbox (Default)"),
+pub(super) const PROMPT_STYLES: [(&str, &str); 4] = [
+    ("auto", "Auto (Dynamic)"),
+    ("", "Xbox"),
     ("playstation", "PlayStation"),
     ("keyboard", "Keyboard"),
 ];
 
-/// Logical CPU count used to auto-scale worker threads.
+/// Logical CPU count used to auto-scale worker threads (8 if Windows cannot
+/// say, as the game's own thin-list default does).
 pub(super) fn logical_cpus() -> usize {
-    std::thread::available_parallelism().map_or(16, usize::from)
+    std::thread::available_parallelism().map_or(8, usize::from)
 }
 
-/// CPU-scaled `(thin, wide)` worker thread counts for profile `idx` on `logical` CPUs.
+/// CPU-scaled `(thin, wide)` worker thread counts for profile `idx` on
+/// `logical` CPUs. Auto's thin count comes from the game's own rule
+/// ([`victory_gpu::list::default_thin_threads`]) so that the launcher and the
+/// game cannot disagree about it.
 pub(super) fn threads_for(idx: usize, logical: usize) -> (usize, usize) {
     let n = logical.max(2);
     match idx {
         1 => ((n * 3 / 8).clamp(2, 8), (n / 5).clamp(1, 4)),        // Low
         2 => ((n / 2).clamp(3, 12), (n / 4).clamp(2, 6)),           // Medium
-        3 => ((n * 3 / 4).clamp(4, 16), (n * 3 / 8).clamp(2, 10)),  // High
-        4 => (n.clamp(4, 20), (n / 2).clamp(2, 12)),                // Max
-        _ => ((n * 3 / 4).clamp(4, 16), (n / 3).clamp(2, 10)),      // Auto
+        3 => ((n * 3 / 4).clamp(4, 24), (n * 3 / 8).clamp(2, 10)),  // High
+        4 => (n.clamp(4, 32), (n / 2).clamp(2, 12)),                // Max
+        _ => (victory_gpu::list::default_thin_threads(n), (n / 3).clamp(2, 10)), // Auto
     }
 }
 
@@ -273,11 +286,14 @@ impl Default for Choices {
             inplace: 1,
             threads: 0,
             log: true,
+            log_stats: false,
             skip_intro: false,
             prepare: false,
             prompts: 0,
+            kbm: true,
             phone_youtube: false,
             save_profile: String::new(),
+            shader_pack_prompted: false,
             extra: String::new(),
         }
     }
@@ -412,7 +428,7 @@ impl Choices {
         c.framegen_3 = on("framegen_3", c.framegen_3);
         if let Some(v) = own.get("dlss_fg").and_then(|v| v.parse::<u8>().ok()) {
             c.dlss_fg = match v {
-                2..=4 => v,
+                2..=6 => v,
                 _ => 0,
             };
         }
@@ -445,6 +461,7 @@ impl Choices {
             c.threads = pos;
         }
         c.log = on("log", c.log);
+        c.log_stats = on("log_stats", c.log_stats);
         c.skip_intro = on("skip_intro", c.skip_intro);
         c.prepare = on("prepare", c.prepare);
         if let Some(key) = own.get("prompts")
@@ -452,8 +469,10 @@ impl Choices {
         {
             c.prompts = pos;
         }
+        c.kbm = on("kbm", c.kbm);
         c.phone_youtube = on("phone_youtube", c.phone_youtube);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
+        c.shader_pack_prompted = on("shader_pack_prompted", c.shader_pack_prompted);
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
@@ -470,7 +489,7 @@ impl Choices {
         let bit = |b: bool| if b { "1" } else { "0" };
         let inplace = self.inplace.min(2).to_string();
         let dlss_fg = match self.dlss_fg {
-            2..=4 => self.dlss_fg.to_string(),
+            2..=6 => self.dlss_fg.to_string(),
             _ => "0".to_owned(),
         };
         let threads = THREAD_PROFILES.get(self.threads).map_or("auto", |(k, _)| *k);
@@ -496,11 +515,14 @@ impl Choices {
             ("inplace", inplace.as_str()),
             ("threads", threads),
             ("log", bit(self.log)),
+            ("log_stats", bit(self.log_stats)),
             ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
             ("prompts", prompts),
+            ("kbm", bit(self.kbm)),
             ("phone_youtube", bit(self.phone_youtube)),
             ("save_profile", self.save_profile.as_str()),
+            ("shader_pack_prompted", bit(self.shader_pack_prompted)),
             ("extra", self.extra.as_str()),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
@@ -568,7 +590,13 @@ impl Choices {
         let mut set = |k: &str, v: &str| out.insert(k.to_owned(), v.to_owned());
         if self.fast {
             let (thin, wide) = thread_counts(self.threads);
-            set("VICTORY_THIN_THREADS", &thin.to_string());
+            // Auto (profile 0) leaves `VICTORY_THIN_THREADS` unset: the game
+            // scales the default to the machine with
+            // `victory_gpu::list::default_thin_threads`, so the rule lives in
+            // one place. Low..Max are explicit choices and pin a count.
+            if self.threads != 0 {
+                set("VICTORY_THIN_THREADS", &thin.to_string());
+            }
             set("VICTORY_WIDE_THREADS", &wide.to_string());
         }
         if self.inplace > 0 {
@@ -585,7 +613,7 @@ impl Choices {
             set("VICTORY_FSR_FRAMEGEN", "0");
         }
         if dlss_fg_on {
-            set("VICTORY_DLSS_FG_MULT", &self.dlss_fg.clamp(2, 4).to_string());
+            set("VICTORY_DLSS_FG_MULT", &self.dlss_fg.clamp(2, 6).to_string());
         }
         if self.framegen_3 {
             set("VICTORY_FRAMEGEN_VERSION", "3");
@@ -601,8 +629,19 @@ impl Choices {
         {
             set("VICTORY_PROMPTS", key);
         }
+        if self.kbm {
+            set("VICTORY_KBM_GTA", "1");
+            set("VICTORY_MOUSE_CAMERA", "direct");
+            set("VICTORY_MOUSE_RAW", "1");
+            set("VICTORY_KEYBOARD_DRIVING", "1");
+            set("VICTORY_VEHICLE_AUTO_CENTER", "auto");
+        }
         if self.phone_youtube {
             set("VICTORY_PHONE_YOUTUBE", "1");
+        }
+        if self.log_stats {
+            set("VICTORY_STATS_LOG", "1");
+            set("VICTORY_MEM_BREAKDOWN", "1");
         }
         let out_res = self.output.trim();
         if !out_res.is_empty() && !out_res.eq_ignore_ascii_case("3840x2160") {
@@ -806,11 +845,14 @@ mod tests {
             inplace: 2,
             threads: 4,
             log: false,
+            log_stats: true,
             skip_intro: true,
             prepare: true,
             prompts: 1,
+            kbm: false,
             phone_youtube: true,
             save_profile: "Testing".into(),
+            shader_pack_prompted: true,
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");
@@ -871,6 +913,56 @@ mod tests {
     }
 
     #[test]
+    fn dlss_fg_multiplier_takes_two_through_six() {
+        // The launcher file keeps each offered multiplier, and reads it back.
+        for mult in 2..=6u8 {
+            let c = Choices::read(&format!("nvidia=1\ndlss_fg={mult}\n"), "");
+            assert_eq!(c.dlss_fg, mult);
+            assert_eq!(Choices::read(&c.own(), "").dlss_fg, mult);
+        }
+        // 0/1/7 and junk are not offered (older files, hand edits): back to AMD FSR FG.
+        for bad in ["0", "1", "7", "x"] {
+            let c = Choices::read(&format!("nvidia=1\ndlss_fg={bad}\n"), "");
+            assert_eq!(c.dlss_fg, 0, "{bad:?} is not offered");
+        }
+        // The run gets the chosen multiplier, clamped to 2..=6 for the child's env.
+        let nv = Choices::default_for(Some(GpuVendor::Nvidia));
+        for (chosen, sent) in [(2u8, "2"), (4, "4"), (5, "5"), (6, "6")] {
+            let c = Choices { fsr: 1, framegen: true, dlss_fg: chosen, ..nv.clone() };
+            assert_eq!(c.settings(false)["VICTORY_DLSS_FG_MULT"], sent);
+        }
+        let c = Choices { fsr: 1, framegen: true, dlss_fg: 9, ..nv };
+        assert_eq!(c.settings(false)["VICTORY_DLSS_FG_MULT"], "6");
+    }
+
+    #[test]
+    fn the_settings_file_carries_the_rage9_switches() {
+        // Typed in the launcher and kept in its own file (`extra=`), the
+        // switches are handed to the run as environment variables.
+        let extra = "VICTORY_SMALL_CULL=1.35; VICTORY_LOW_SHADOWS=1024; \
+                     VICTORY_SHADOW_CASCADES=2; VICTORY_SHADOW_DIST=low; \
+                     VICTORY_LOW_VOLUMETRIC=1; VICTORY_TREE_TESS=0; \
+                     VICTORY_WORLD_DIST_SCALE=0.75";
+        let c = Choices { extra: extra.into(), ..Choices::default() };
+        let read = Choices::read(&c.own(), "");
+        assert_eq!(read.extra, extra, "the settings file kept them");
+        let settings = read.settings(false);
+        for (key, value) in [
+            ("VICTORY_SMALL_CULL", "1.35"),
+            ("VICTORY_LOW_SHADOWS", "1024"),
+            ("VICTORY_SHADOW_CASCADES", "2"),
+            ("VICTORY_SHADOW_DIST", "low"),
+            ("VICTORY_LOW_VOLUMETRIC", "1"),
+            ("VICTORY_TREE_TESS", "0"),
+            ("VICTORY_WORLD_DIST_SCALE", "0.75"),
+        ] {
+            assert_eq!(settings.get(key).map(String::as_str), Some(value), "{key}");
+            // And the overrides editor offers each one by the same name.
+            assert!(crate::launcher::overrides::lookup(key).is_some(), "{key} is not offered");
+        }
+    }
+
+    #[test]
     fn what_a_run_gets() {
         let c = Choices { fsr: 1, framegen: true, gpu_opt: false, inplace: 0, ..Choices::default() };
         let s = c.settings(false);
@@ -920,24 +1012,49 @@ mod tests {
         let (max_thin, max_wide) = thread_counts(4);
         assert_eq!(ip["VICTORY_THIN_THREADS"], max_thin.to_string());
         assert_eq!(ip["VICTORY_WIDE_THREADS"], max_wide.to_string());
+        // Auto (the default) leaves the thin count to the game's own CPU rule.
+        assert!(!opt.contains_key("VICTORY_THIN_THREADS"));
+        assert_eq!(opt["VICTORY_WIDE_THREADS"], thread_counts(0).1.to_string());
         // Scaling across smaller and larger CPUs for every preset.
         assert_eq!(threads_for(0, 8), (6, 2));
         assert_eq!(threads_for(1, 8), (3, 1));
         assert_eq!(threads_for(4, 8), (8, 4));
-        assert_eq!(threads_for(0, 16), (12, 5));
+        assert_eq!(threads_for(0, 16), (14, 5));
         assert_eq!(threads_for(2, 16), (8, 4));
         assert_eq!(threads_for(4, 16), (16, 8));
-        assert_eq!(threads_for(0, 32), (16, 10));
-        assert_eq!(threads_for(4, 32), (20, 12));
+        assert_eq!(threads_for(0, 32), (30, 10));
+        assert_eq!(threads_for(3, 32), (24, 10));
+        assert_eq!(threads_for(4, 32), (32, 12));
+        // Auto never exceeds Max, and Low <= Medium <= High <= Max on any CPU count.
+        for cpus in [4usize, 8, 12, 16, 24, 32, 64] {
+            let (auto, _) = threads_for(0, cpus);
+            let (low, _) = threads_for(1, cpus);
+            let (med, _) = threads_for(2, cpus);
+            let (high, _) = threads_for(3, cpus);
+            let (max, _) = threads_for(4, cpus);
+            assert!(low <= med && med <= high && high <= max, "cpus={cpus}");
+            assert!(auto <= max, "Auto ({auto}) exceeded Max ({max}) on {cpus} CPUs");
+        }
         // Skip intro sets VICTORY_SKIP_BINK=intro (and stays unset when off).
         assert!(!s.contains_key("VICTORY_SKIP_BINK"));
+        // Extra diagnostic logging sets VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1 (off by default).
+        assert!(!s.contains_key("VICTORY_STATS_LOG"));
+        assert!(!s.contains_key("VICTORY_MEM_BREAKDOWN"));
+        let diag = Choices { log_stats: true, ..Choices::default() };
+        assert!(Choices::read(&diag.own(), "").log_stats);
+        let diag_env = diag.settings(false);
+        assert_eq!(diag_env["VICTORY_STATS_LOG"], "1");
+        assert_eq!(diag_env["VICTORY_MEM_BREAKDOWN"], "1");
         let skipped = Choices { skip_intro: true, ..Choices::default() }.settings(false);
         assert_eq!(skipped["VICTORY_SKIP_BINK"], "intro");
-        // Button prompts set VICTORY_PROMPTS=playstation|keyboard (unset for Xbox default).
-        assert!(!s.contains_key("VICTORY_PROMPTS"));
-        let ps = Choices { prompts: 1, ..Choices::default() }.settings(false);
+        // Button prompts default to Auto (Dynamic) -> VICTORY_PROMPTS=auto,
+        // or pinned to Xbox (unset), PlayStation, or Keyboard.
+        assert_eq!(s["VICTORY_PROMPTS"], "auto");
+        let xb = Choices { prompts: 1, ..Choices::default() }.settings(false);
+        assert!(!xb.contains_key("VICTORY_PROMPTS"));
+        let ps = Choices { prompts: 2, ..Choices::default() }.settings(false);
         assert_eq!(ps["VICTORY_PROMPTS"], "playstation");
-        let kb = Choices { prompts: 2, ..Choices::default() }.settings(false);
+        let kb = Choices { prompts: 3, ..Choices::default() }.settings(false);
         assert_eq!(kb["VICTORY_PROMPTS"], "keyboard");
         // Series S mode keeps the PC upscaler and frame generation, at the console's own output size.
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);

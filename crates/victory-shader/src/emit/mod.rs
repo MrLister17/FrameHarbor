@@ -119,6 +119,8 @@ mod threading;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
+mod rayquery_tests;
+#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod typed_half_tests;
@@ -130,6 +132,7 @@ mod water_tile_append;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+pub mod postfx;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -147,20 +150,27 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_va_cache_on, hdr_clamp_on, host_hw_bvh_active, host_hw_bvh_opcode, host_native_fp16,
-    host_nvidia, host_settings, hw_bvh_switch, lds_bounds_on, legacy_mul_key, mesh_split_on,
-    nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on, set_host_hw_bvh,
-    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
+    bvh_va_cache_on, hdr_clamp_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
+    host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, lds_bounds_on, legacy_mul_key,
+    mesh_split_on, nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on,
+    resolve_heap_first_lane, set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16,
+    set_host_nvidia, set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_MEMORY_VAS, SLOT_STRIDES, SLOT_STRIDES_BYTES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES,
-    VIEW_INTEGER, VIEW_SIGNED, VIEW_SIZES, VIEW_STRIDE_BITS, VIEW_UAV, constants_raw, raw_views,
-    set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
+    SLOT_STRIDES_COUNT, SLOT_TLAS_BASE, SLOT_TLAS_MAX, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
+    USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    VIEW_ADDRESSES, VIEW_INTEGER, VIEW_SIGNED, VIEW_SIZES, VIEW_STRIDE_BITS, VIEW_UAV,
+    constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
+
+/// The 16-byte DXBC MD5 digest D3D12 checks over a container's bytes past the
+/// 20-byte header (`bytes[20..]`).
+pub fn container_digest(bytes: &[u8]) -> [u8; 16] {
+    container::hash(bytes.get(20..).unwrap_or_default())
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -193,6 +203,25 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Dark screen edges (`VICTORY_DARK_EDGES`): the title's own look is kept
+/// unless the variable is `0`, `off`, `false` or `no`; then the PostFX
+/// composite's screen gradient and the local-exposure grid's copy of it are
+/// made multiplies by 1.0 before the program is lowered ([`postfx`]). Part of
+/// the translation: the shader cache keys on it.
+pub fn dark_edges_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !switch_off(std::env::var("VICTORY_DARK_EDGES").ok().as_deref()))
+}
+
+/// Whether a switch's value turns its feature off: `0`, `off`, `false` or
+/// `no`, case and outer spaces ignored. Pure, for testing.
+fn switch_off(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 /// Which of a translated program's group barriers wait for the whole
 /// group (`GroupMemoryBarrierWithGroupSync`); the others keep their memory
 /// fence and lose the wait. A wait that some thread of the group never
@@ -218,6 +247,104 @@ pub fn group_sync() -> u8 {
         Some("1") => 1,
         _ => 2,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT=1` (off by default; being measured): hardware ray tracing.
+/// The console's traversal loops of the title's ray-tracing compute programs
+/// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
+/// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
+/// (`rayquery.rs`); a loop that is not keeps the software traversal
+/// (`intersect.rs`), which then always misses: the
+/// hardware path's structures are the host's, and the console-format ones a
+/// software walk would read are not kept up. The host binds the top-level
+/// structures of the lifted queries at [`SLOT_TLAS_BASE`]..=[`SLOT_TLAS_MAX`]
+/// ([`HostShader::ray_queries`]). Part of the translation: the shader cache
+/// keys on it. With the switch off nothing of this runs and the translation
+/// is what it was. (After VIctory-NVIDIA PR #3706.)
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT_LIFT=0` (diagnostic; unset or any other value: the loops
+/// are lifted): with [`hw_rt`], no traversal loop is lifted to `RayQuery`,
+/// so every ray takes the software walk's forced miss, while the host keeps
+/// everything else of the hardware path. It tells a device removal in the
+/// structure building from one in the lifted traversal. The loops are still
+/// found and counted (`lifted 0 of N`, reason `VICTORY_HW_RT_LIFT=0`). Part
+/// of the translation: the shader cache keys on it.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's forced node-test miss ([`rt_miss`]), for its thread only.
+    pub(crate) static TEST_RT_MISS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the ray-tracing node test answers "nothing hit" for every node
+/// without [`hw_rt`]: never in a run (this tree has no switch for it), only
+/// in a test that asks for that form (`TEST_RT_MISS`), the reference the
+/// ray-query tests compare a loop left unlifted with.
+pub(crate) fn rt_miss() -> bool {
+    #[cfg(test)]
+    if TEST_RT_MISS.get() {
+        return true;
+    }
+    false
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`). The host binds
+    /// there the host structure of the console structure whose address is in
+    /// the buffer descriptor at dword `table_dword` of the table of root
+    /// parameter `table_root_slot`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others keep the software walk).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -379,7 +506,7 @@ pub fn rdna_float() -> u32 {
     })
 }
 
-/// The bits of [`rdna_float`].
+/// The bits of [`rdna_float`] (and of [`host_float`]).
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
     /// that orders -0 below +0.
@@ -393,7 +520,50 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
+    /// With [`LEGACY`]: the product is +0 exactly where a factor is 0, asked
+    /// of the factors, so a product of two numbers that are not 0 keeps the
+    /// -0 it may round to, as on the console (NVIDIA's forms,
+    /// [`super::host_float`]). Not one of [`ALL`].
+    pub const ZERO_SIGN: u32 = 16;
     pub const ALL: u32 = 15;
+}
+
+/// On an NVIDIA host ([`set_host_nvidia`]), and only when `VICTORY_HOST_FLOAT`
+/// asks: which of [`rdna`]'s forms are written there too, each kept only where
+/// it gives the console's result to the bit on the card. The legacy product
+/// then asks its factors whether one is 0 even where they are finite
+/// ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
+/// [`rdna::FRACT`] (hosts whose Frc gives 1.0).
+///
+/// From Lesloo/longroad 630bdb4 (`LONGROAD_HOST_FLOAT`, off; GPL-3.0), itself
+/// from HUAXIANs/VIctory-RTX 7ef45ba4 (`DARNER_HOST_FLOAT`, on Darner). Measured
+/// there: on an RTX 4070 SUPER the title's pipelines 50.7 -> 40.3 and
+/// 44.4 -> 36.5 ms in two of four replays; on an RTX 5080, 4K DLSS Quality with
+/// ray tracing, 23.5 -> 26.2 fps, 1% low 8.7 -> 10.3, the same picture, and the
+/// bit test 0 of 2,925 cases different.
+///
+/// Off unless set (unset or `0`: the spelled-out forms, as before): it changes
+/// every translation, and its gains were measured on other cards and another
+/// build. `1`: all of [`HOST_FLOAT_ALL`]; any other number (decimal or `0x`
+/// hex): those of its bits. Part of the translation: the shader cache keys on
+/// it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_host_float(std::env::var("VICTORY_HOST_FLOAT").ok().as_deref()))
+}
+
+/// Every form [`host_float`] may write on an NVIDIA card.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+
+/// `VICTORY_HOST_FLOAT`'s value ([`host_float`]): unset, empty or `0` =>
+/// none; `1` => all of [`HOST_FLOAT_ALL`]; otherwise those of its bits. Pure,
+/// for testing.
+fn parse_host_float(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") => 0,
+        Some("1") => HOST_FLOAT_ALL,
+        other => parse_set(other, 0, HOST_FLOAT_ALL),
+    }
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -431,6 +601,10 @@ pub fn fast_math() -> u8 {
 /// 2x FP16 throughput (`v_pk_fma_f16`) and halving FP16 VGPR pressure on GPUs
 /// that report `Native16BitShaderOpsSupported`.
 pub fn native_fp16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_NATIVE_FP16.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_FP16").is_some_and(|v| v == "1"))
         && lower::host_native_fp16()
@@ -494,6 +668,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
+    /// without any).
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -585,6 +762,10 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     if lower::host_max_wave() == 32 && lower::nvidia_mode() && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
     }
+    // Dark screen edges (`VICTORY_DARK_EDGES=0`): the composite's screen
+    // gradient and the local-exposure grid's copy of it are made multiplies
+    // by 1.0, before the program is lowered.
+    postfx::apply(&mut native, container, !dark_edges_on());
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -1226,6 +1407,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
 }

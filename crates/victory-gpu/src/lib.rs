@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees.
 
 #[cfg(windows)]
+pub mod achieve;
+#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;
@@ -61,7 +63,13 @@ mod frameharbor_streaming;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+pub mod hdr;
+#[cfg(windows)]
 mod host;
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): DXR 1.1 structures for the
+/// title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module).
+#[cfg(windows)]
+pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -114,6 +122,8 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+#[cfg(windows)]
+pub mod shader_replace;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -174,14 +184,26 @@ pub fn frame_phase() -> u32 {
 /// (3840x2160 on a 5120x2160 screen: 640 black columns each side); where it
 /// does not, it is scaled to the window as without the switch.
 pub fn borderless() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch::on("VICTORY_BORDERLESS"))
+    borderless_cell().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Updates the runtime borderless fullscreen flag (called by `lifecycle` on F12
+/// toggle so ultrawide pillarboxing tracks runtime transitions).
+pub fn set_borderless(on: bool) {
+    borderless_cell().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn borderless_cell() -> &'static std::sync::atomic::AtomicBool {
+    static ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::sync::atomic::AtomicBool::new(switch::on("VICTORY_BORDERLESS")))
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+#[cfg(windows)]
+pub use memory::ready_ahead as title_memory_ready_ahead;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
@@ -200,8 +222,8 @@ pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_watched,
-    title_memory_written,
+    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_of,
+    title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_remapping_of_ranges,
+    title_memory_splitting, title_memory_unmapping, title_memory_watched, title_memory_written,
     title_memory_gpu_only, title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
 };

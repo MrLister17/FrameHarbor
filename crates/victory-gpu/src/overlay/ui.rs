@@ -17,6 +17,8 @@ use egui::{Align, Align2, Color32, FontId, Key, Layout, Margin, Pos2, Rect, Rich
 
 use super::feed::TitleKnob;
 use crate::live::{Entry, HudCorner, HudStyle, Kind, MenuLayout};
+use victory_core::bindings::{self, Action as BindAction, Bindings};
+use victory_core::pad::VK_ESCAPE;
 
 /// egui has a text field's keyboard focus (Esc is then its, not the menu's).
 static WANTS_KEYBOARD: AtomicBool = AtomicBool::new(false);
@@ -261,6 +263,16 @@ pub(crate) struct Generation {
     pub(crate) hudless: f64,
 }
 
+/// The runtime's DirectStorage requests and file reads
+/// (`crate::overlay::feed::FileReads`), with the bytes read as a rate.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct FileIo {
+    /// Requests running at the same time, on average.
+    pub(crate) active: f64,
+    pub(crate) queued: usize,
+    pub(crate) mb_per_s: f64,
+}
+
 /// What the overlay shows, taken a few times a second.
 #[derive(Clone, Default)]
 pub(crate) struct Stats {
@@ -307,6 +319,7 @@ pub(crate) struct Stats {
     pub(crate) commit_used: u64,
     pub(crate) commit_total: u64,
     pub(crate) translators: Option<Translators>,
+    pub(crate) file_io: Option<FileIo>,
     /// Slots, due, waiting for memory, partly uploaded, oldest due (frames);
     /// uploads and bytes since the start.
     pub(crate) texture_queue: [u64; 5],
@@ -365,28 +378,33 @@ pub(crate) enum Tab {
     Display,
     Graphics,
     Overlay,
+    Keys,
+    Achievements,
     Cheats,
     Tunables,
     Dev,
 }
 
 #[cfg(test)]
-const TABS: [(Tab, &str); 6] = [
+const TABS: [(Tab, &str); 8] = [
     (Tab::Display, "Display"),
     (Tab::Graphics, "Graphics"),
     (Tab::Overlay, "Overlay"),
+    (Tab::Keys, "Keys"),
+    (Tab::Achievements, "Achievements"),
     (Tab::Cheats, "Cheats"),
     (Tab::Tunables, "Tunables"),
     (Tab::Dev, "Dev"),
 ];
 
-/// Tabs shown: player tabs (`Display`, `Graphics`, `Overlay`), plus opt-in
-/// `Cheats` and Dev (`Tunables`, `Dev`) tabs.
+/// Tabs shown: player tabs (`Display`, `Graphics`, `Overlay`, `Achievements`),
+/// plus opt-in `Cheats` and Dev (`Tunables`, `Dev`) tabs.
 #[cfg(test)]
 fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
     let cheats = crate::live::CHEATS.get();
     let dev = crate::live::DEV_MODE.get();
     TABS.into_iter().filter(move |(t, _)| match t {
+        Tab::Achievements => crate::achieve::enabled(),
         Tab::Cheats => cheats,
         Tab::Tunables | Tab::Dev => dev,
         _ => true,
@@ -438,6 +456,8 @@ pub(crate) struct MenuState {
     /// `quality`, `balanced`, `performance`) and version (`3`, `4`), read
     /// from the saved settings once.
     pub(crate) fsr_next: Option<(String, String)>,
+    /// The action the Keyboard & Mouse page waits for a key or button to bind.
+    pub(crate) rebind: Option<BindAction>,
     /// Optional filter on the Dev tab's launch variables list.
     pub(crate) env_filter: String,
     /// Last hovered or clicked item key on the active tab.
@@ -491,6 +511,7 @@ impl Default for MenuState {
             title_edits: Vec::new(),
             content_height: 0.0,
             fsr_next: None,
+            rebind: None,
             env_filter: String::new(),
             selected_key: String::new(),
             selected_tab: Tab::default(),
@@ -983,6 +1004,40 @@ fn shadow_text(painter: &egui::Painter, pos: Pos2, text: &str, font: FontId, col
     painter.text(pos, Align2::LEFT_CENTER, text, font, color)
 }
 
+/// The F3 HUD's build/console/card/CPU footer, in the HUD's dim monospace
+/// style (MiniVI's and sixmoon's panels name what a screenshot was taken
+/// with); a line the build does not know is not drawn.
+fn hud_identity(ui: &mut egui::Ui, stats: &Stats) {
+    for line in crate::host::panel::identity_lines(
+        crate::host::panel::VERSION,
+        crate::host::panel::BUILD,
+        crate::console::current().mode(),
+        &stats.gpu_name,
+        &stats.cpu_name,
+    ) {
+        if !line.is_empty() {
+            ui.label(RichText::new(line).size(10.0).monospace().color(DIM));
+        }
+    }
+}
+
+/// Shadowed variant of [`hud_identity`] for the frameless HUD layout, aligned
+/// with the 10 px left offset of the meter rows so it stays legible over bright skies.
+fn hud_identity_shadowed(ui: &mut egui::Ui, stats: &Stats, shadow_a: f32) {
+    for line in crate::host::panel::identity_lines(
+        crate::host::panel::VERSION,
+        crate::host::panel::BUILD,
+        crate::console::current().mode(),
+        &stats.gpu_name,
+        &stats.cpu_name,
+    ) {
+        if !line.is_empty() {
+            let (r, _) = ui.allocate_exact_size(vec2(246.0, 13.0), Sense::hover());
+            shadow_text(ui.painter(), pos2(r.left() + 10.0, r.center().y), &line, FontId::monospace(10.0), DIM, shadow_a);
+        }
+    }
+}
+
 /// Layout D (default): Frameless — zero box/border/background, sharp left
 /// accent ticks, crisp shadowed monospace telemetry, and unframed amber sparkline.
 fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, show_cpu_ram: bool, show_dev: bool) {
@@ -1091,6 +1146,10 @@ fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: boo
         if stats.pipelines_making > 0 {
             meter(ui, AMBER, "PSO", format!("{} compiling", stats.pipelines_making), AMBER, String::new(), DIM);
         }
+
+        // What the run is: appended below the numbers, which keep their places.
+        ui.add_space(2.0);
+        hud_identity_shadowed(ui, stats, shadow_a);
     });
 }
 
@@ -1303,6 +1362,9 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
             if stats.pipelines_making > 0 {
                 kv(ui, "Pipelines", format!("{} compiling", stats.pipelines_making), AMBER);
             }
+            // What the run is, under the numbers, which keep their places.
+            hairline(ui);
+            hud_identity(ui, stats);
         })
         .response;
     ui.painter().rect_filled(Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height())), 0.0, ROSE);
@@ -1968,6 +2030,592 @@ pub(crate) fn rec_mark(ctx: &egui::Context, text: &str) {
         });
 }
 
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn ease_in_cubic(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * u
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0) - 1.0;
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    1.0 + C3 * u * u * u + C1 * u * u
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let u = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Paints a crisp vector trophy cup centered at `center` within a `size x size`
+/// box so Xbox and PS5 popups never rely on missing font emoji glyphs.
+fn paint_trophy_cup(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let pt = |nx: f32, ny: f32| pos2(center.x + nx * size, center.y + ny * size);
+    let handle_w = (size * 0.085).max(1.25);
+
+    // Left and right curved handles behind the bowl.
+    let left_handle = vec![
+        pt(-0.27, -0.31),
+        pt(-0.45, -0.29),
+        pt(-0.47, -0.13),
+        pt(-0.37, 0.01),
+        pt(-0.20, 0.05),
+    ];
+    let right_handle = vec![
+        pt(0.27, -0.31),
+        pt(0.45, -0.29),
+        pt(0.47, -0.13),
+        pt(0.37, 0.01),
+        pt(0.20, 0.05),
+    ];
+    p.add(egui::Shape::line(left_handle, Stroke::new(handle_w, color)));
+    p.add(egui::Shape::line(right_handle, Stroke::new(handle_w, color)));
+
+    // Top rim bar.
+    p.rect_filled(Rect::from_min_max(pt(-0.33, -0.44), pt(0.33, -0.36)), (size * 0.03).max(0.5), color);
+
+    // Tapered chalice bowl.
+    let bowl = vec![
+        pt(-0.30, -0.37),
+        pt(0.30, -0.37),
+        pt(0.27, -0.10),
+        pt(0.20, 0.07),
+        pt(0.09, 0.16),
+        pt(-0.09, 0.16),
+        pt(-0.20, 0.07),
+        pt(-0.27, -0.10),
+    ];
+    p.add(egui::Shape::convex_polygon(bowl, color, Stroke::NONE));
+
+    // Slender stem.
+    p.rect_filled(Rect::from_min_max(pt(-0.075, 0.13), pt(0.075, 0.32)), 0.0, color);
+
+    // Stepped pedestal & base plinth.
+    p.rect_filled(Rect::from_min_max(pt(-0.19, 0.30), pt(0.19, 0.38)), (size * 0.025).max(0.5), color);
+    p.rect_filled(Rect::from_min_max(pt(-0.31, 0.38), pt(0.31, 0.46)), (size * 0.03).max(0.5), color);
+}
+
+/// Paints a soft diagonal gloss sheen clipped to `clip`.
+fn paint_sheen(p: &egui::Painter, clip: Rect, progress: f32, alpha: f32) {
+    if !(0.0..=1.0).contains(&progress) || alpha <= 0.004 {
+        return;
+    }
+    let clipped = p.with_clip_rect(clip);
+    let span = clip.width() + clip.height() * 1.4;
+    let x = clip.left() - clip.height() * 0.7 + span * progress;
+    let band = (clip.height() * 0.62).max(28.0);
+    let slant = clip.height() * 0.42;
+    let poly = vec![
+        pos2(x, clip.top() - 2.0),
+        pos2(x + band, clip.top() - 2.0),
+        pos2(x + band - slant, clip.bottom() + 2.0),
+        pos2(x - slant, clip.bottom() + 2.0),
+    ];
+    clipped.add(egui::Shape::convex_polygon(poly, rgba_f(255, 255, 255, alpha), Stroke::NONE));
+}
+
+/// Animated Xbox Series X|S style achievement popup (bottom-center expanding pill).
+fn draw_xbox_toast(ctx: &egui::Context, entry: &crate::achieve::Entry, elapsed: f32, duration: f32) {
+    let screen = ctx.content_rect();
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("victory achievement")));
+    let t = elapsed.clamp(0.0, duration);
+
+    let title = if entry.platinum { "All achievements unlocked" } else { "Achievement unlocked" };
+    let subtitle = if entry.points > 0 { format!("{} - {}", entry.points, entry.name) } else { entry.name.clone() };
+
+    let title_font = FontId::proportional(17.0);
+    let sub_font = FontId::proportional(15.0);
+    let g_font = FontId::proportional(10.5);
+
+    let title_w = p.layout_no_wrap(title.to_owned(), title_font.clone(), Color32::WHITE).size().x;
+    let sub_w = p.layout_no_wrap(subtitle.clone(), sub_font.clone(), Color32::WHITE).size().x
+        + if entry.points > 0 { 22.0 } else { 0.0 };
+
+    let height = 68.0f32;
+    let max_w = (screen.width() - 64.0).clamp(320.0, 600.0);
+    let target_w = (height + 18.0 + title_w.max(sub_w) + 34.0).clamp(360.0, max_w);
+
+    // Phase 1: circle pop-in -> Phase 2: pill unfurls outward -> Phase 3: collapse -> pop-out.
+    let pop_in = (t / 0.34).clamp(0.0, 1.0);
+    let pop_out = ((t - (duration - 0.28)) / 0.28).clamp(0.0, 1.0);
+    let scale = if t < 0.34 {
+        0.18 + 0.82 * ease_out_back(pop_in)
+    } else if pop_out > 0.0 {
+        1.0 - 0.72 * ease_in_cubic(pop_out)
+    } else {
+        1.0
+    };
+    let alpha = (smoothstep(0.0, 0.14, t) * (1.0 - pop_out)).clamp(0.0, 1.0);
+    if alpha <= 0.005 || scale <= 0.05 {
+        return;
+    }
+
+    let expand_in = ease_out_cubic(((t - 0.24) / 0.48).clamp(0.0, 1.0));
+    let expand_out = 1.0 - ease_in_cubic(((t - (duration - 0.72)) / 0.44).clamp(0.0, 1.0));
+    let expand = expand_in.min(expand_out);
+
+    let text_in = ease_out_cubic(((t - 0.42) / 0.32).clamp(0.0, 1.0));
+    let text_out = 1.0 - ease_in_cubic(((t - (duration - 0.80)) / 0.26).clamp(0.0, 1.0));
+    let text_alpha = (text_in.min(text_out) * alpha).clamp(0.0, 1.0);
+    let text_slide = (1.0 - text_in) * 12.0;
+
+    let cur_h = height * scale;
+    let cur_r = cur_h * 0.5;
+    let cur_w = cur_h + (target_w - height) * expand * scale.min(1.0);
+
+    let cx = screen.center().x;
+    let cy = screen.bottom() - 44.0 - height * 0.5;
+    let pill = Rect::from_center_size(pos2(cx, cy), vec2(cur_w, cur_h));
+    let circle_ctr = pos2(pill.left() + cur_r, cy);
+
+    // Subtle expanding halo ring when the emblem pops in.
+    if (0.08..0.64).contains(&t) {
+        let ru = ((t - 0.08) / 0.56).clamp(0.0, 1.0);
+        let ring_r = cur_r * (1.0 + 0.55 * ease_out_cubic(ru));
+        let ring_a = (1.0 - ru) * (1.0 - ru) * 0.46 * alpha;
+        p.circle_stroke(circle_ctr, ring_r, Stroke::new(2.0_f32, rgba_f(95, 165, 255, ring_a)));
+    }
+
+    // Soft layered drop shadow underneath the pill.
+    p.rect_filled(pill.translate(vec2(0.0, 4.0)).expand(2.5), cur_r + 2.5, rgba_f(0, 6, 18, 0.34 * alpha));
+    p.rect_filled(pill.translate(vec2(0.0, 2.0)).expand(0.5), cur_r + 0.5, rgba_f(0, 8, 24, 0.28 * alpha));
+
+    // Royal Xbox blue pill body (#0F387A).
+    p.rect_filled(pill, cur_r, rgba_f(15, 56, 122, 0.96 * alpha));
+
+    // Diagonal sheen sweep right after opening.
+    if (0.72..1.42).contains(&t) {
+        let sp = (t - 0.72) / 0.70;
+        let sa = (sp * std::f32::consts::PI).sin() * 0.11 * alpha;
+        paint_sheen(&p, pill, sp, sa);
+    }
+
+    // Subtle crisp outer highlight rim.
+    p.rect_stroke(pill, cur_r, Stroke::new(1.0_f32, rgba_f(115, 175, 255, 0.22 * alpha)), StrokeKind::Inside);
+
+    // Left vibrant blue circular trophy emblem (#1456B8).
+    p.circle_filled(circle_ctr, cur_r, rgba_f(20, 86, 184, 0.99 * alpha));
+    p.circle_filled(circle_ctr, cur_r * 0.84, rgba_f(34, 108, 212, 0.28 * alpha));
+    if entry.platinum {
+        p.circle_stroke(circle_ctr, cur_r - 1.2, Stroke::new(2.0_f32, rgba_f(255, 218, 110, 0.88 * alpha)));
+    }
+
+    // Pure white vector trophy cup inside the emblem circle.
+    paint_trophy_cup(&p, circle_ctr, cur_h * 0.50, rgba_f(255, 255, 255, alpha));
+
+    // Text block clipped neatly inside the expanding pill body.
+    if text_alpha > 0.01 && pill.width() > cur_h + 18.0 {
+        let text_clip = Rect::from_min_max(
+            pos2(pill.left() + cur_h + 6.0, pill.top()),
+            pos2(pill.right() - 14.0, pill.bottom()),
+        );
+        let tp = p.with_clip_rect(text_clip);
+        let base_x = pill.left() + cur_h + 18.0 - text_slide;
+
+        let title_galley = tp.layout_no_wrap(title.to_owned(), title_font, rgba_f(255, 255, 255, text_alpha));
+        let title_pos = pos2(base_x, cy - 11.0 - title_galley.size().y * 0.5);
+        tp.galley(title_pos, title_galley, Color32::TRANSPARENT);
+
+        let sub_y = cy + 12.5;
+        let mut sub_x = base_x;
+        if entry.points > 0 {
+            let badge_ctr = pos2(base_x + 7.8, sub_y);
+            tp.circle_filled(badge_ctr, 7.8, rgba_f(246, 250, 255, text_alpha));
+            let g_galley = tp.layout_no_wrap("G".to_owned(), g_font, rgba_f(15, 56, 122, text_alpha));
+            tp.galley(badge_ctr - g_galley.size() * 0.5 + vec2(0.2, 0.2), g_galley, Color32::TRANSPARENT);
+            sub_x += 21.0;
+        }
+        let sub_galley = tp.layout_no_wrap(subtitle, sub_font, rgba_f(232, 241, 255, text_alpha));
+        let sub_pos = pos2(sub_x, sub_y - sub_galley.size().y * 0.5);
+        tp.galley(sub_pos, sub_galley, Color32::TRANSPARENT);
+    }
+}
+
+/// Per-context cache of decoded achievement icon textures (`None` caches misses
+/// so uncached IDs are not re-probed from disk every frame).
+#[derive(Clone, Default)]
+struct AchievementIconCache(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, Option<egui::TextureHandle>>>>,
+);
+
+fn achievement_icon_cache(ctx: &egui::Context) -> AchievementIconCache {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<AchievementIconCache>(egui::Id::new("victory_achieve_icons")).clone()
+    })
+}
+
+fn achievement_icon_texture(ctx: &egui::Context, id: u32) -> Option<egui::TextureHandle> {
+    if id == 0 {
+        return None;
+    }
+    let cache = achievement_icon_cache(ctx);
+    if let Ok(map) = cache.0.lock()
+        && let Some(entry) = map.get(&id)
+    {
+        return entry.clone();
+    }
+    let loaded = crate::achieve::load_icon_rgba(id).map(|(w, h, rgba)| {
+        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        ctx.load_texture(format!("victory_achieve_icon_{id}"), image, egui::TextureOptions::LINEAR)
+    });
+    if let Ok(mut map) = cache.0.lock() {
+        map.insert(id, loaded.clone());
+    }
+    loaded
+}
+
+fn clear_achievement_icon_cache(ctx: &egui::Context) {
+    let cache = achievement_icon_cache(ctx);
+    if let Ok(mut map) = cache.0.lock() {
+        map.clear();
+    }
+}
+
+/// Center-cropped square UV rectangle for a texture (maps 16:9 achievement
+/// banners cleanly into the PS5 popup's 1:1 trophy tile without distortion).
+fn center_square_uv(size: [usize; 2]) -> Rect {
+    let (w, h) = (size[0] as f32, size[1] as f32);
+    if w <= 0.0 || h <= 0.0 || (w - h).abs() < 1.0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    if w > h {
+        let pad = (1.0 - h / w) * 0.5;
+        Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
+    } else {
+        let pad = (1.0 - w / h) * 0.5;
+        Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
+    }
+}
+
+/// Animated PlayStation 5 style trophy popup (top-right dark frosted slide-in card).
+fn draw_ps5_toast(ctx: &egui::Context, entry: &crate::achieve::Entry, elapsed: f32, duration: f32) {
+    let screen = ctx.content_rect();
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("victory achievement")));
+    let t = elapsed.clamp(0.0, duration);
+
+    let enter = ease_out_cubic((t / 0.40).clamp(0.0, 1.0));
+    let exit = ease_in_cubic(((t - (duration - 0.42)) / 0.42).clamp(0.0, 1.0));
+    let alpha = (ease_out_cubic((t / 0.26).clamp(0.0, 1.0)) * (1.0 - exit)).clamp(0.0, 1.0);
+    if alpha <= 0.005 {
+        return;
+    }
+    let slide_x = (1.0 - enter) * 76.0 + exit * 76.0;
+
+    let title_font = FontId::proportional(17.0);
+    let sub_font = FontId::proportional(13.5);
+    let subtitle = if entry.platinum { "Platinum trophy earned!" } else { "Trophy earned!" };
+
+    let title_w = p.layout_no_wrap(entry.name.clone(), title_font.clone(), Color32::WHITE).size().x + 22.0;
+    let sub_w = p.layout_no_wrap(subtitle.to_owned(), sub_font.clone(), Color32::WHITE).size().x;
+
+    let height = 72.0f32;
+    let corner = 12.0f32;
+    let max_w = (screen.width() - 64.0).clamp(320.0, 540.0);
+    let width = (14.0 + 46.0 + 14.0 + title_w.max(sub_w) + 28.0).clamp(360.0, max_w);
+
+    let card = Rect::from_min_size(
+        pos2(screen.right() - 28.0 - width + slide_x, screen.top() + 28.0),
+        vec2(width, height),
+    );
+
+    // Metallic trophy tier palette (Bronze / Silver / Gold / Platinum).
+    let (tr, tg, tb) = if entry.platinum {
+        (190, 232, 255)
+    } else if entry.points >= 50 {
+        (232, 194, 92)
+    } else if entry.points >= 25 {
+        (208, 216, 228)
+    } else {
+        (206, 138, 102)
+    };
+
+    // Soft layered drop shadow.
+    p.rect_filled(card.translate(vec2(0.0, 5.0)).expand(3.0), corner + 3.0, rgba_f(0, 0, 0, 0.30 * alpha));
+    p.rect_filled(card.translate(vec2(0.0, 2.0)).expand(1.0), corner + 1.0, rgba_f(0, 0, 0, 0.26 * alpha));
+
+    // Dark frosted PS5 charcoal card (#1C1E24).
+    p.rect_filled(card, corner, rgba_f(28, 30, 36, 0.94 * alpha));
+
+    // Subtle sheen sweep across the dark card.
+    if (0.32..1.06).contains(&t) {
+        let sp = (t - 0.32) / 0.74;
+        let sa = (sp * std::f32::consts::PI).sin() * 0.085 * alpha;
+        paint_sheen(&p, card, sp, sa);
+    }
+
+    // Crisp hairline border + subtle top-edge light catch.
+    p.rect_stroke(card, corner, Stroke::new(1.0_f32, rgba_f(255, 255, 255, 0.14 * alpha)), StrokeKind::Inside);
+
+    // Left framed trophy tile (46x46 rounded square): real cached artwork when
+    // available, falling back cleanly to our vector trophy crest.
+    let tile = Rect::from_min_size(pos2(card.left() + 14.0, card.center().y - 23.0), vec2(46.0, 46.0));
+    p.rect_filled(tile, 7.0, rgba_f(14, 18, 28, 0.98 * alpha));
+    if let Some(tex) = achievement_icon_texture(ctx, entry.id) {
+        let inner = tile.shrink(2.0);
+        let uv = center_square_uv(tex.size());
+        p.image(tex.id(), inner, uv, Color32::from_white_alpha((alpha * 255.0).round() as u8));
+        p.rect_stroke(tile, 7.0, Stroke::new(1.2_f32, rgba_f(tr, tg, tb, 0.65 * alpha)), StrokeKind::Inside);
+    } else {
+        p.circle_filled(tile.center(), 18.0, rgba_f(tr, tg, tb, 0.16 * alpha));
+        p.rect_stroke(tile, 7.0, Stroke::new(1.2_f32, rgba_f(tr, tg, tb, 0.58 * alpha)), StrokeKind::Inside);
+        paint_trophy_cup(&p, tile.center(), 24.0, rgba_f(tr, tg, tb, 0.96 * alpha));
+    }
+
+    // Text block clipped inside card.
+    let text_x = tile.right() + 14.0;
+    let text_clip = Rect::from_min_max(pos2(text_x - 2.0, card.top()), pos2(card.right() - 14.0, card.bottom()));
+    let tp = p.with_clip_rect(text_clip);
+
+    // Upper row: small inline metallic trophy icon + achievement name.
+    let title_y = card.center().y - 11.0;
+    let mini_ctr = pos2(text_x + 7.5, title_y + 0.5);
+    paint_trophy_cup(&tp, mini_ctr, 15.5, rgba_f(tr, tg, tb, alpha));
+    let title_galley = tp.layout_no_wrap(entry.name.clone(), title_font, rgba_f(242, 245, 250, alpha));
+    tp.galley(pos2(text_x + 21.0, title_y - title_galley.size().y * 0.5), title_galley, Color32::TRANSPARENT);
+
+    // Lower row: muted PS5 "Trophy earned!" subtitle.
+    let sub_y = card.center().y + 13.0;
+    let sub_galley = tp.layout_no_wrap(subtitle.to_owned(), sub_font, rgba_f(152, 158, 170, alpha));
+    tp.galley(pos2(text_x, sub_y - sub_galley.size().y * 0.5), sub_galley, Color32::TRANSPARENT);
+}
+
+/// Animated Steam style achievement popup (bottom-right dark slate slide-up card).
+fn draw_steam_toast(ctx: &egui::Context, entry: &crate::achieve::Entry, elapsed: f32, duration: f32) {
+    let screen = ctx.content_rect();
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("victory achievement")));
+    let t = elapsed.clamp(0.0, duration);
+
+    let enter = ease_out_cubic((t / 0.34).clamp(0.0, 1.0));
+    let exit = ease_in_cubic(((t - (duration - 0.36)) / 0.36).clamp(0.0, 1.0));
+    let alpha = (ease_out_cubic((t / 0.22).clamp(0.0, 1.0)) * (1.0 - exit)).clamp(0.0, 1.0);
+    if alpha <= 0.005 {
+        return;
+    }
+
+    let heading = if entry.platinum { "All Achievements Unlocked!" } else { "Achievement Unlocked!" };
+    let head_font = FontId::proportional(14.5);
+    let name_font = FontId::proportional(13.5);
+
+    let head_w = p.layout_no_wrap(heading.to_owned(), head_font.clone(), Color32::WHITE).size().x;
+    let width = (12.0 + 64.0 + 14.0 + head_w.max(192.0) + 18.0).clamp(304.0, (screen.width() - 32.0).clamp(304.0, 380.0));
+    let height = 88.0f32;
+    let slide_y = (1.0 - enter) * (height + 6.0) + exit * (height + 6.0);
+
+    let card = Rect::from_min_size(
+        pos2(screen.right() - width, screen.bottom() - height + slide_y),
+        vec2(width, height),
+    );
+
+    // Subtle soft shadow behind the docked Steam notification panel.
+    p.rect_filled(card.translate(vec2(-2.0, -2.0)).expand(2.0), 2.0, rgba_f(0, 0, 0, 0.36 * alpha));
+
+    // Classic Steam dark slate panel (#1F242D) with subtle upper tone lift.
+    p.rect_filled(card, 0.0, rgba_f(31, 36, 45, 0.97 * alpha));
+    let top_band = Rect::from_min_max(card.min, pos2(card.right(), card.top() + card.height() * 0.48));
+    p.rect_filled(top_band, 0.0, rgba_f(255, 255, 255, 0.025 * alpha));
+
+    // Subtle diagonal sheen sweep shortly after sliding up.
+    if (0.28..0.96).contains(&t) {
+        let sp = (t - 0.28) / 0.68;
+        let sa = (sp * std::f32::consts::PI).sin() * 0.07 * alpha;
+        paint_sheen(&p, card, sp, sa);
+    }
+
+    // Crisp 1px Steam top & left framing hairlines.
+    let border_col = if entry.platinum {
+        rgba_f(232, 195, 90, 0.55 * alpha)
+    } else {
+        rgba_f(68, 80, 98, 0.85 * alpha)
+    };
+    p.line_segment([card.left_top(), card.right_top()], Stroke::new(1.0_f32, border_col));
+    p.line_segment([card.left_top(), card.left_bottom()], Stroke::new(1.0_f32, border_col));
+
+    // Left 64x64 square achievement icon tile.
+    let icon_rect = Rect::from_min_size(pos2(card.left() + 12.0, card.center().y - 32.0), vec2(64.0, 64.0));
+    p.rect_filled(icon_rect, 1.0, rgba_f(18, 22, 29, 0.98 * alpha));
+    if let Some(tex) = achievement_icon_texture(ctx, entry.id) {
+        let uv = center_square_uv(tex.size());
+        p.image(tex.id(), icon_rect.shrink(1.0), uv, Color32::from_white_alpha((alpha * 255.0).round() as u8));
+    } else {
+        let cup_col = if entry.platinum {
+            rgba_f(238, 202, 102, 0.95 * alpha)
+        } else {
+            rgba_f(182, 198, 222, 0.92 * alpha)
+        };
+        paint_trophy_cup(&p, icon_rect.center(), 34.0, cup_col);
+    }
+    let icon_border = if entry.platinum {
+        rgba_f(236, 198, 92, 0.88 * alpha)
+    } else {
+        rgba_f(88, 102, 122, 0.85 * alpha)
+    };
+    p.rect_stroke(icon_rect, 1.0, Stroke::new(1.0_f32, icon_border), StrokeKind::Inside);
+
+    // Right text block: "Achievement Unlocked!" + wrapped achievement name.
+    let text_x = icon_rect.right() + 14.0;
+    let wrap_w = (card.right() - text_x - 12.0).max(120.0);
+    let tp = p.with_clip_rect(Rect::from_min_max(pos2(text_x - 1.0, card.top() + 4.0), pos2(card.right() - 8.0, card.bottom() - 4.0)));
+
+    let head_galley = tp.layout_no_wrap(heading.to_owned(), head_font, rgba_f(226, 232, 240, alpha));
+    let name_galley = tp.layout(entry.name.clone(), name_font, rgba_f(158, 168, 182, alpha), wrap_w);
+    let gap = 7.0f32;
+    let total_h = head_galley.size().y + gap + name_galley.size().y;
+    let start_y = (card.center().y - total_h * 0.5).max(card.top() + 10.0);
+
+    tp.galley(pos2(text_x, start_y), head_galley.clone(), Color32::TRANSPARENT);
+    tp.galley(pos2(text_x, start_y + head_galley.size().y + gap), name_galley, Color32::TRANSPARENT);
+}
+
+/// Embedded ReVIctory starting-screen emblem PNG (transparent RGBA).
+const BOOT_LOGO_PNG: &[u8] = include_bytes!("../../assets/boot-logo.png");
+
+/// Fade-in duration (seconds) for the starting-screen welcome logo.
+pub(crate) const BOOT_WELCOME_FADE_S: f32 = 0.45;
+
+#[derive(Clone, Default)]
+struct BootLogoCache(std::sync::Arc<std::sync::Mutex<Option<Option<egui::TextureHandle>>>>);
+
+/// Loads the starting-screen logo PNG: an optional user override
+/// (`%LOCALAPPDATA%\revictory\boot-logo.png` or `boot-logo.png` beside
+/// `victory.exe`), falling back to the embedded [`BOOT_LOGO_PNG`].
+fn load_boot_logo_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    let mut candidates = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(std::path::PathBuf::from(local).join("revictory").join("boot-logo.png"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("boot-logo.png"));
+    }
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Some(decoded) = crate::achieve::decode_png_rgba(&bytes)
+        {
+            tracing::info!(path = %path.display(), w = decoded.0, h = decoded.1, "boot_logo: loaded custom override");
+            return Some(decoded);
+        }
+    }
+    crate::achieve::decode_png_rgba(BOOT_LOGO_PNG)
+}
+
+fn boot_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let cache = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<BootLogoCache>(egui::Id::new("victory_boot_logo")).clone()
+    });
+    if let Ok(slot) = cache.0.lock()
+        && let Some(cached) = slot.as_ref()
+    {
+        return cached.clone();
+    }
+    let loaded = load_boot_logo_rgba().map(|(w, h, rgba)| {
+        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        ctx.load_texture("victory_boot_logo_tex", image, egui::TextureOptions::LINEAR)
+    });
+    if let Ok(mut slot) = cache.0.lock() {
+        *slot = Some(loaded.clone());
+    }
+    loaded
+}
+
+/// Centered `"WELCOME TO"` + ReVIctory emblem shown on the title's dark
+/// `boot_flow` starting screen (`ACCOUNT PICKER (Y) / PLAYER (A)`), leaving
+/// the bottom-right native prompts completely untouched.
+pub(crate) fn boot_welcome(ctx: &egui::Context, elapsed: f32) {
+    let screen = ctx.content_rect();
+    if screen.width() < 64.0 || screen.height() < 64.0 {
+        return;
+    }
+    let t = (elapsed / BOOT_WELCOME_FADE_S).clamp(0.0, 1.0);
+    let alpha = ease_out_cubic(t);
+    if alpha <= 0.005 {
+        return;
+    }
+    let lift = (1.0 - alpha) * 12.0;
+
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("victory boot welcome")));
+    let cx = screen.center().x;
+
+    let heading_size = (screen.height() * 0.025).clamp(18.0, 28.0);
+    let heading_font = FontId::proportional(heading_size);
+    let heading_text = "W E L C O M E   T O".to_owned();
+    let heading_galley = p.layout_no_wrap(heading_text.clone(), heading_font.clone(), rgba_f(242, 236, 255, 0.92 * alpha));
+    let heading_shadow = p.layout_no_wrap(heading_text, heading_font, rgba_f(8, 6, 16, 0.65 * alpha));
+    let heading_size_px = heading_galley.size();
+
+    let tex = boot_logo_texture(ctx);
+    let (logo_w, logo_h) = if let Some(ref tex) = tex {
+        let [tw, th] = tex.size();
+        let aspect = (tw as f32 / (th.max(1) as f32)).max(0.1);
+        let mut h = (screen.height() * 0.36).clamp(150.0, 360.0);
+        let mut w = h * aspect;
+        let max_w = screen.width() * 0.62;
+        if w > max_w {
+            w = max_w;
+            h = w / aspect;
+        }
+        (w, h)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let gap = if logo_h > 0.0 { (screen.height() * 0.022).clamp(14.0, 26.0) } else { 0.0 };
+    let total_h = heading_size_px.y + gap + logo_h;
+    // Slightly above dead center so the bottom-right prompt bar has generous breathing room.
+    let top_y = screen.center().y - total_h * 0.5 - screen.height() * 0.015 + lift;
+
+    // Subtle Vice-City accent hairlines flanking "WELCOME TO".
+    let rule_y = top_y + heading_size_px.y * 0.5;
+    let rule_gap = 18.0;
+    let rule_len = (logo_w * 0.16).clamp(36.0, 84.0);
+    let heading_left = cx - heading_size_px.x * 0.5;
+    let heading_right = cx + heading_size_px.x * 0.5;
+    let rule_stroke = Stroke::new(1.5_f32, rgba_f(244, 138, 114, 0.62 * alpha));
+    p.line_segment(
+        [pos2(heading_left - rule_gap - rule_len, rule_y), pos2(heading_left - rule_gap, rule_y)],
+        rule_stroke,
+    );
+    p.line_segment(
+        [pos2(heading_right + rule_gap, rule_y), pos2(heading_right + rule_gap + rule_len, rule_y)],
+        rule_stroke,
+    );
+
+    let text_pos = pos2(heading_left, top_y);
+    p.galley(text_pos + vec2(0.0, 2.0), heading_shadow, Color32::TRANSPARENT);
+    p.galley(text_pos, heading_galley, Color32::TRANSPARENT);
+
+    if let Some(tex) = tex {
+        let logo_rect = Rect::from_min_size(
+            pos2(cx - logo_w * 0.5, top_y + heading_size_px.y + gap),
+            vec2(logo_w, logo_h),
+        );
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        p.image(tex.id(), logo_rect, uv, Color32::from_white_alpha((alpha * 255.0).round() as u8));
+    }
+}
+
+/// An achievement just reached (`crate::achieve`): animated Xbox (bottom-center),
+/// PS5 (top-right), or Steam (bottom-right) popup with its matching chime.
+pub(crate) fn achievement_toast(ctx: &egui::Context) {
+    let Some(active) = crate::achieve::toast_frame() else { return };
+    match active.toast.style {
+        crate::achieve::ResolvedStyle::Xbox => {
+            draw_xbox_toast(ctx, &active.toast.entry, active.elapsed, active.duration);
+        }
+        crate::achieve::ResolvedStyle::Ps5 => {
+            draw_ps5_toast(ctx, &active.toast.entry, active.elapsed, active.duration);
+        }
+        crate::achieve::ResolvedStyle::Steam => {
+            draw_steam_toast(ctx, &active.toast.entry, active.elapsed, active.duration);
+        }
+    }
+}
+
 // ============================================================================
 // Live Entry Row Helper
 // ============================================================================
@@ -2105,9 +2753,32 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
     }
 
     // 2. Frame Generation toggle.
-    if let Some(e) = crate::live::entries().iter().find(|e| e.group == "Frame generation") {
+    let mut fg_entries = crate::live::entries().iter().filter(|e| e.group == "Frame generation");
+    if let Some(e) = fg_entries.next() {
         let fg_sub = if fg_live { (fg_line.as_str(), TEAL) } else { (fg_line.as_str(), DIM) };
         entry_row(ui, state, e, Some(fg_sub), inspector);
+    }
+    // The switches that go with it (on async compute): FSR only, as the
+    // FSR version selector below. Exclude NVIDIA's DLSS multiplier entry.
+    if !dlss_active {
+        for e in fg_entries.filter(|e| e.name() != "VICTORY_DLSS_FG_MULT") {
+            entry_row(ui, state, e, None, inspector);
+        }
+    }
+
+    // 2b. DLSS Frame Generation multiplier: 2x..6x, live once generation is on.
+    // (Only when this run asked for DLSS FG; AMD FSR FG is 2x only.)
+    if crate::dlss::fg_requested()
+        && let Some(e) = crate::live::entries().iter().find(|e| e.name() == "VICTORY_DLSS_FG_MULT")
+    {
+        let requested = crate::dlss::fg_multiplier();
+        let (effective, max_mult) = crate::dlss::effective_fg_multiplier();
+        let sub = if requested > effective {
+            format!("Now {effective}x (GPU max {max_mult}x)")
+        } else {
+            format!("Now {effective}x")
+        };
+        entry_row(ui, state, e, Some((sub.as_str(), DIM)), inspector);
     }
 
     // 3. Upscaler Quality dropdown (shows active DLSS/FSR cleanly).
@@ -2282,7 +2953,7 @@ fn knob_description(name: &str) -> &'static str {
         "globalIlluminationQuality" => "Bounce-lighting fidelity across interiors and streets. High GPU cost in dense urban scenes.",
         "ambientLightingQuality" => "Ambient sky and bounce fill quality across world geometry.",
         "reflectionQuality" => "Reflection resolution and update fidelity on glass, water, and vehicles.",
-        "taa" => "Built-in Temporal Anti-Aliasing and subpixel jitter. When DLSS or FSR is active, the upscaler handles temporal anti-aliasing.",
+        "taa" => "Built-in Temporal Anti-Aliasing and subpixel jitter. When DLSS or FSR is active, the upscaler handles temporal anti-aliasing and this is turned off (0) unless you pick a level here or set VICTORY_KEEP_GAME_TAA=1.",
         "textureQuality" => "Streaming mip bias and surface detail resolution. Directly impacts VRAM usage.",
         "volumetricsQuality" => "Volumetric fog, clouds, and atmospheric light shafts.",
         "treeQuality" => "Near-field foliage density, branches, and leaf geometry detail.",
@@ -2361,14 +3032,6 @@ fn stage_quality_preset(state: &mut MenuState, knobs: &[TitleKnob], tier: u32) {
 }
 
 fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
-    entry_row_by_name(
-        ui,
-        state,
-        "VICTORY_GLASS_DEBUG",
-        Some(("0=off · 1=magenta after TemporalResolve · 2=t58 mask · 3=cyan after UpscaleAlpha", AMBER)),
-        inspector,
-    );
-    ui.add_space(4.0);
     let settings = super::feed::title_settings();
     let Some(settings) = settings.as_ref() else {
         ui.add_space(6.0);
@@ -2441,12 +3104,20 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
                 for k in group {
                     let chosen = state.title_edits.iter().find(|(n, _)| *n == k.name).map_or(k.value, |e| e.1);
                     let edited = chosen != k.value;
+                    // While an external upscaler answers, the title's TAA is
+                    // held at 0 unless the user picks a level (`super::taa`):
+                    // the row shows that 0, not a live value read before the
+                    // change reached the title, so it does not read as the
+                    // title's default (larp #518).
+                    let staged = state.title_edits.iter().any(|(n, _)| *n == k.name);
+                    let forced_off = k.name == super::taa::TAA && editable && !staged && super::taa::bypassing();
+                    let shown = if forced_off { 0 } else { chosen };
                     let nice = knob_label(k.name);
                     let display = if nice.is_empty() { k.name } else { nice };
                     let choices: Vec<u32> = knob_choices(k).collect();
-                    let pos = choices.iter().position(|&v| v == chosen).unwrap_or(0);
-                    let short = knob_short_value(k.name, chosen);
-                    let mut next_pick = chosen;
+                    let pos = choices.iter().position(|&v| v == shown).unwrap_or(0);
+                    let short = knob_short_value(k.name, shown);
+                    let mut next_pick = shown;
 
                     let active = glass_row(
                         ui,
@@ -2454,8 +3125,14 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
                         k.name,
                         display,
                         None,
-                        if edited { Some(("PENDING", ROSE_SOFT, ROSE_TEXT)) } else { None },
-                        edited || k.value != k.start,
+                        if edited {
+                            Some(("PENDING", ROSE_SOFT, ROSE_TEXT))
+                        } else if forced_off {
+                            Some(("UPSCALER", TEAL_SOFT, TEAL))
+                        } else {
+                            None
+                        },
+                        edited || k.value != k.start || forced_off,
                         |ui| {
                             let delta = vice_stepper(ui, &short, edited, editable);
                             if delta != 0 && !choices.is_empty() {
@@ -2464,14 +3141,22 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
                             }
                         },
                     );
-                    if next_pick != chosen {
+                    if next_pick != shown {
                         state.title_edits.retain(|(n, _)| *n != k.name);
-                        if next_pick != k.value {
+                        // A level picked over the bypass is the user's choice
+                        // even when it equals the live one: it must be sent so
+                        // it wins from then on.
+                        if next_pick != k.value || forced_off {
                             state.title_edits.push((k.name, next_pick));
                         }
                     }
                     if active {
-                        let extra = if edited {
+                        let extra = if forced_off {
+                            format!(
+                                " Forced off while an external upscaler answers (the title's own would be {}); VICTORY_KEEP_GAME_TAA=1 keeps it.",
+                                knob_value(k.name, k.value)
+                            )
+                        } else if edited {
                             format!(" Pending: {} (live: {}).", knob_value(k.name, chosen), knob_value(k.name, k.value))
                         } else {
                             format!(" Current: {}.", knob_value(k.name, k.value))
@@ -2647,11 +3332,11 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
         |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if ui.selectable_label(!speedo_metric, RichText::new("MPH").size(11.0).strong()).clicked() {
-                    super::set_speedo_metric(false);
-                }
-                if ui.selectable_label(speedo_metric, RichText::new("KM/H").size(11.0).strong()).clicked() {
+                if chip_button(ui, "KM/H", speedo_metric, true).clicked() {
                     super::set_speedo_metric(true);
+                }
+                if chip_button(ui, "MPH", !speedo_metric, true).clicked() {
+                    super::set_speedo_metric(false);
                 }
             });
         },
@@ -2739,6 +3424,330 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
     entry_row_by_name(ui, state, "VICTORY_HIDE_CURSOR", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_CHEATS", Some(("Adds Cheats tab to F1 menu", DIM)), inspector);
     entry_row_by_name(ui, state, "VICTORY_DEV_MODE", Some(("Adds Dev & Tunables tabs (telemetry, tools & live tunables)", DIM)), inspector);
+}
+
+// ============================================================================
+// Tab 4: Achievements (kept on this PC from the title's own updates)
+// ============================================================================
+
+/// The achievements the title sent, kept on this PC (`crate::achieve`): what
+/// was unlocked when, and what is left. The names, the points and the
+/// descriptions are the service's, so they come from the player's own
+/// `achievements-list.txt` when there is one; none ships here.
+fn achievements_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    let list = crate::achieve::all();
+    let (got, total, points, most) = crate::achieve::totals();
+    section_label(ui, "Achievements Kept on This PC");
+    egui::Frame::new()
+        .fill(GLASS_PANEL)
+        .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
+        .corner_radius(2.0)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let colour = if total > 0 && got == total { ROSE } else { TEXT };
+            kv(ui, "Unlocked", format!("{got} of {total}"), colour);
+            kv(ui, "Points", format!("{points} of {most}"), TEXT);
+            ui.label(
+                RichText::new(
+                    "Kept in %LOCALAPPDATA%\\revictory\\achievements.txt. Names, descriptions and points \
+                     are read from achievements-list.txt in that folder or beside victory.exe.",
+                )
+                .size(10.0)
+                .color(FAINT),
+            );
+            ui.horizontal(|ui| {
+                if chip_button(ui, "Reload list", false, true).clicked() {
+                    let n = crate::achieve::reload_list();
+                    clear_achievement_icon_cache(ui.ctx());
+                    let now = ui.ctx().input(|i| i.time) as f32;
+                    let msg = if n > 0 {
+                        format!("Achievements list loaded ({n} entries)")
+                    } else {
+                        "No achievements-list.txt found in %LOCALAPPDATA%\\revictory or beside victory.exe".to_owned()
+                    };
+                    state.note = Some((msg, now));
+                }
+            });
+        });
+
+    section_label(ui, "Notification Popup");
+    let cur_style = crate::achieve::toast_style();
+    let style_active = glass_row(
+        ui,
+        state,
+        "achievements.popup_style",
+        "Popup style",
+        Some(("Xbox (bottom-center) · PS5 (top-right) · Steam (bottom-right)", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        cur_style != crate::achieve::ToastStyle::Auto,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // Row control column uses right-to-left layout, so reverse to display Auto · Xbox · PS5 · Steam left-to-right.
+                for option in crate::achieve::ToastStyle::ALL.into_iter().rev() {
+                    if chip_button(ui, option.label(), cur_style == option, true).clicked() {
+                        crate::achieve::set_toast_style(option);
+                    }
+                }
+            });
+        },
+    );
+    if style_active {
+        *inspector = InspectorInfo {
+            title: "Achievement Popup Style".to_owned(),
+            body: "Choose between the bottom-center animated Xbox Series X|S pill, top-right animated PS5 trophy card, bottom-right animated Steam toast, or Auto (follows VICTORY_PROMPTS). Saved in overlay.txt; VICTORY_ACHIEVEMENT_STYLE overrides at launch.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    if list.is_empty() {
+        ui.add_space(4.0);
+        note(
+            ui,
+            "No achievements yet: each one the game unlocks appears here, with a card and a chime \
+             at the moment it is reached.",
+            DIM,
+        );
+        return;
+    }
+    section_label(ui, "The List");
+    // Probe once via the in-memory texture cache so scrolling 55 rows does zero
+    // per-frame filesystem stats while keeping thumbnail columns cleanly aligned.
+    let show_thumbs = list
+        .first()
+        .is_some_and(|(e, _)| achievement_icon_texture(ui.ctx(), e.id).is_some());
+    for (entry, at) in &list {
+        let key = format!("achievements.{}", entry.id);
+        let label = format!("{}  {}", if at.is_some() { "★" } else { "☆" }, entry.name);
+        let subtitle = if entry.about.is_empty() { "No description on this PC".to_owned() } else { entry.about.clone() };
+        let points = (entry.points > 0).then(|| format!("{} PTS", entry.points));
+        let date = at.map(crate::achieve::format_date).unwrap_or_else(|| "—".to_owned());
+        let earned = at.is_some();
+        let active = glass_row(
+            ui,
+            state,
+            &key,
+            &label,
+            Some((subtitle.as_str(), if earned { DIM } else { FAINT })),
+            points.as_deref().map(|p| (p, ROSE_SOFT, ROSE)),
+            false,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new(&date).size(10.0).monospace().color(if earned { ROSE_TEXT } else { FAINT }));
+                    if show_thumbs {
+                        let (thumb, _) = ui.allocate_exact_size(vec2(56.0, 32.0), Sense::hover());
+                        if ui.is_rect_visible(thumb) {
+                            let p = ui.painter();
+                            p.rect_filled(thumb, 3.0, GLASS_WELL);
+                            if let Some(tex) = achievement_icon_texture(ui.ctx(), entry.id) {
+                                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                                let tint = if earned { Color32::WHITE } else { rgba_f(165, 170, 185, 0.55) };
+                                p.image(tex.id(), thumb.shrink(1.0), uv, tint);
+                            }
+                            let border = if earned { ROSE_BORDER } else { BORDER_SUBTLE };
+                            p.rect_stroke(thumb, 3.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                        }
+                    }
+                });
+            },
+        );
+        if active {
+            let when = if earned { format!("Unlocked on {date}.") } else { "Not unlocked yet.".to_owned() };
+            *inspector = InspectorInfo { title: entry.name.clone(), body: format!("{subtitle} {when}"), reset_entry: None };
+        }
+    }
+}
+
+// ============================================================================
+// Tab 4b: Keyboard & Mouse (bindings.txt)
+// ============================================================================
+
+/// One action's line on the Keyboard & Mouse page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BindingRow {
+    action: BindAction,
+    /// The action's name in the menu.
+    label: &'static str,
+    /// The keys that drive it, as key caps (`W`, `Shift / ↵`, `LMB`).
+    keys: String,
+    /// Whether the page waits for the key to put here, or the action has none.
+    state: BindingState,
+}
+
+/// What a row's keys say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingState {
+    /// The action's keys.
+    Keys,
+    /// The page waits for the key or button to bind.
+    Waiting,
+    /// No key drives the action.
+    Unbound,
+}
+
+/// A key as the menu names it: its key-cap name, or its virtual-key code in
+/// hex for one the prompts have no picture for.
+fn binding_key_label(key: u8) -> String {
+    bindings::key_label(key).map_or_else(|| format!("0x{key:02X}"), str::to_owned)
+}
+
+/// The rows of the Keyboard & Mouse page, one per action in the game's order:
+/// each bound key named as its key cap, "Press a key…" for the action the page
+/// waits for, and "Unbound" for an action with no key.
+fn binding_rows(bindings: &Bindings, pending: Option<BindAction>) -> Vec<BindingRow> {
+    BindAction::ALL
+        .iter()
+        .map(|&action| {
+            let keys: Vec<String> = bindings.keys_for(action).iter().map(|&key| binding_key_label(key)).collect();
+            let (keys, state) = if pending == Some(action) {
+                ("Press a key…".to_owned(), BindingState::Waiting)
+            } else if keys.is_empty() {
+                ("Unbound".to_owned(), BindingState::Unbound)
+            } else {
+                (keys.join(" / "), BindingState::Keys)
+            };
+            BindingRow { action, label: action.label(), keys, state }
+        })
+        .collect()
+}
+
+/// The Keyboard & Mouse page: every action, the keys that drive it, and a
+/// click that takes the next key or mouse button (`bindings.txt`), written to
+/// the file and used by the game at once.
+fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    let now = ui.ctx().input(|input| input.time) as f32;
+    // A key or button pressed while the page waited goes to its action now.
+    if let Some(action) = state.rebind
+        && let Some(vk) = super::input::take_captured()
+    {
+        let said = if vk == u16::from(VK_ESCAPE) {
+            format!("{}: unchanged", action.label())
+        } else if let Ok(key) = u8::try_from(vk) {
+            match bindings::set(action, vec![key]) {
+                Ok(()) => match bindings::key_label(key) {
+                    Some(label) => format!("{}: {label}", action.label()),
+                    None => format!("{}: saved", action.label()),
+                },
+                Err(error) => format!("{}: {error}", action.label()),
+            }
+        } else {
+            format!("{}: that key cannot be bound", action.label())
+        };
+        state.note = Some((said, now));
+        state.rebind = None;
+        super::input::capture_cancel();
+    }
+    // If capture was cancelled externally (e.g. closing F1 called `capture_cancel`),
+    // clear `state.rebind` instead of silently re-arming capture on reopen.
+    if state.rebind.is_some() && !super::input::capture_armed() {
+        state.rebind = None;
+    }
+
+    if !bindings::enabled() {
+        note(
+            ui,
+            "Keyboard & mouse controls are off: turn on Keyboard & mouse controls in the launcher to use these keys.",
+            AMBER,
+        );
+        ui.add_space(2.0);
+    }
+    let file = bindings::path().map_or_else(
+        || "bindings.txt (no user folder to keep it in)".to_owned(),
+        |path| path.display().to_string(),
+    );
+    ui.add(egui::Label::new(RichText::new(format!("File: {file}")).size(10.0).monospace().color(DIM)).truncate());
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Click an action, then press the key or mouse button to use; Esc cancels. \
+                 Saved and used at once; the title's key-cap prompts take the file from the next start.",
+            )
+            .size(10.0)
+            .color(DIM),
+        )
+        .wrap(),
+    );
+
+    let current = bindings::snapshot();
+    let mut section = "";
+    let mut arm = None;
+    let mut clear = None;
+    for row in binding_rows(&current, state.rebind) {
+        if row.action.section() != section {
+            section = row.action.section();
+            section_label(ui, section);
+        }
+        let pending = row.state == BindingState::Waiting;
+        let mut clicked = false;
+        let mut wiped = false;
+        let active = glass_row(
+            ui,
+            state,
+            &format!("bindings.{}", row.action.name()),
+            row.label,
+            Some((row.action.hint(), DIM)),
+            pending.then_some(("PRESS A KEY", TEAL_SOFT, TEAL)),
+            pending,
+            |ui| {
+                if chip_button(ui, &row.keys, pending, true)
+                    .on_hover_text("Click, then press the key or mouse button to use")
+                    .clicked()
+                {
+                    clicked = true;
+                }
+                if row.state == BindingState::Keys
+                    && chip_button(ui, "×", false, true).on_hover_text("Clear this binding").clicked()
+                {
+                    wiped = true;
+                }
+            },
+        );
+        if clicked {
+            arm = Some(row.action);
+        }
+        if wiped {
+            clear = Some(row.action);
+        }
+        if active {
+            *inspector = InspectorInfo {
+                title: row.label.to_owned(),
+                body: format!(
+                    "{} — click the key, then press the key or mouse button to use.",
+                    row.action.hint()
+                ),
+                reset_entry: None,
+            };
+        }
+    }
+    if let Some(action) = arm {
+        state.rebind = Some(action);
+        super::input::capture_next();
+    }
+    if let Some(action) = clear
+        && let Err(error) = bindings::clear(action)
+    {
+        state.note = Some((error, now));
+    }
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if chip_button(ui, "Restore the built-in keys", false, true).clicked() {
+            if let Err(error) = bindings::reset() {
+                state.note = Some((error, now));
+            } else {
+                state.note = Some(("Keyboard & mouse: the built-in keys".to_owned(), now));
+            }
+        }
+    });
+    if let Some((text, at)) = &state.note
+        && now - at < 4.5
+    {
+        ui.add_space(4.0);
+        note(ui, text, TEAL);
+    }
 }
 
 // ============================================================================
@@ -5581,6 +6590,9 @@ fn dev_tab(
                     kv(ui, "Shader cache", format!("{} hits · {} misses", stats.shader_cache.0, stats.shader_cache.1), DIM);
                     let q = stats.texture_queue;
                     kv(ui, "Tex queue", format!("{} due · {} wait · {} partial", q[1], q[2], q[3]), if q[2] > 0 { AMBER } else { DIM });
+                    if let Some(io) = stats.file_io {
+                        kv(ui, "I/O", format!("{:.1} active · {} queued · {:.0} MB/s", io.active, io.queued, io.mb_per_s), DIM);
+                    }
                     if !stats.cores_pct.is_empty() {
                         ui.add_space(2.0);
                         kv(ui, "CPU load", format!("{:.0}%", stats.cpu_pct), share_color(f64::from(stats.cpu_pct), 80.0, 95.0));
@@ -5641,6 +6653,22 @@ fn dev_tab(
                 if cfg!(feature = "diagnostics") && chip_button(ui, "Record Frame", false, record_enabled).clicked() {
                     actions.push(Action::Record);
                     state.note = Some(("Frame capture queued.".to_owned(), stats.now));
+                }
+                if chip_button(ui, "Test Achievement", false, true).clicked() {
+                    crate::achieve::trigger_preview(None);
+                    state.note = Some(("Achievement popup preview triggered.".to_owned(), stats.now));
+                }
+                if chip_button(ui, "Test Xbox Popup", false, true).clicked() {
+                    crate::achieve::trigger_preview(Some(crate::achieve::ToastStyle::Xbox));
+                    state.note = Some(("Xbox achievement popup preview triggered.".to_owned(), stats.now));
+                }
+                if chip_button(ui, "Test PS5 Popup", false, true).clicked() {
+                    crate::achieve::trigger_preview(Some(crate::achieve::ToastStyle::Ps5));
+                    state.note = Some(("PS5 trophy popup preview triggered.".to_owned(), stats.now));
+                }
+                if chip_button(ui, "Test Steam Popup", false, true).clicked() {
+                    crate::achieve::trigger_preview(Some(crate::achieve::ToastStyle::Steam));
+                    state.note = Some(("Steam achievement popup preview triggered.".to_owned(), stats.now));
                 }
             });
             if let Some((text, at)) = &state.note
@@ -5705,7 +6733,6 @@ fn dev_tab(
                     "VICTORY_AMBIENT_SETTLE ms",
                     "VICTORY_AMBIENT_SETTLE jump",
                     "VICTORY_REFLECT_GLASS",
-                    "VICTORY_GLASS_DEBUG",
                     "VICTORY_REFLECT_WATER",
                     "VICTORY_REFLECT_RAYMISS",
                     "VICTORY_REFLECT_STANDIN_MOST",
@@ -5785,6 +6812,8 @@ enum SidebarPage {
     Display,
     Graphics,
     Overlay,
+    Keys,
+    Achievements,
     Player,
     Vehicles,
     Weapons,
@@ -5797,10 +6826,12 @@ enum SidebarPage {
 }
 
 impl SidebarPage {
-    const ALL: [SidebarPage; 12] = [
+    const ALL: [SidebarPage; 14] = [
         SidebarPage::Display,
         SidebarPage::Graphics,
         SidebarPage::Overlay,
+        SidebarPage::Keys,
+        SidebarPage::Achievements,
         SidebarPage::Player,
         SidebarPage::Vehicles,
         SidebarPage::Weapons,
@@ -5814,7 +6845,11 @@ impl SidebarPage {
 
     fn group(self) -> SidebarGroup {
         match self {
-            SidebarPage::Display | SidebarPage::Graphics | SidebarPage::Overlay => SidebarGroup::System,
+            SidebarPage::Display
+            | SidebarPage::Graphics
+            | SidebarPage::Overlay
+            | SidebarPage::Keys
+            | SidebarPage::Achievements => SidebarGroup::System,
             SidebarPage::Player
             | SidebarPage::Vehicles
             | SidebarPage::Weapons
@@ -5831,6 +6866,8 @@ impl SidebarPage {
             SidebarPage::Display => "Display & FPS",
             SidebarPage::Graphics => "Graphics Quality",
             SidebarPage::Overlay => "HUD & Overlay",
+            SidebarPage::Keys => "Keyboard & Mouse",
+            SidebarPage::Achievements => "Achievements",
             SidebarPage::Player => "Player & Wanted",
             SidebarPage::Vehicles => "Vehicles",
             SidebarPage::Weapons => "Weapons",
@@ -5848,6 +6885,8 @@ impl SidebarPage {
             SidebarPage::Display => "Frame rate cap, FSR upscaler & frame generation",
             SidebarPage::Graphics => "Live quality presets & engine graphics knobs",
             SidebarPage::Overlay => "F3 performance HUD, speedometer & menu layout",
+            SidebarPage::Keys => "Rebind the keyboard and mouse keys of each action",
+            SidebarPage::Achievements => "The achievements the title unlocked, kept on this PC",
             SidebarPage::Player => "Survivability, abilities, wanted level & teleport",
             SidebarPage::Vehicles => "Vehicle physics toys & clickable class spawner",
             SidebarPage::Weapons => "Infinite ammo & live weapon loadout spawner",
@@ -5865,6 +6904,8 @@ impl SidebarPage {
             Tab::Display => SidebarPage::Display,
             Tab::Graphics => SidebarPage::Graphics,
             Tab::Overlay => SidebarPage::Overlay,
+            Tab::Keys => SidebarPage::Keys,
+            Tab::Achievements => SidebarPage::Achievements,
             Tab::Cheats => match state.cheat_subtab {
                 CheatSubTab::Player => SidebarPage::Player,
                 CheatSubTab::Vehicles => SidebarPage::Vehicles,
@@ -5884,6 +6925,8 @@ impl SidebarPage {
             SidebarPage::Display => state.tab = Tab::Display,
             SidebarPage::Graphics => state.tab = Tab::Graphics,
             SidebarPage::Overlay => state.tab = Tab::Overlay,
+            SidebarPage::Keys => state.tab = Tab::Keys,
+            SidebarPage::Achievements => state.tab = Tab::Achievements,
             SidebarPage::Player => {
                 state.tab = Tab::Cheats;
                 state.cheat_subtab = CheatSubTab::Player;
@@ -5936,7 +6979,7 @@ fn visible_sidebar_pages() -> Vec<SidebarPage> {
     SidebarPage::ALL
         .into_iter()
         .filter(|p| match p.group() {
-            SidebarGroup::System => true,
+            SidebarGroup::System => *p != SidebarPage::Achievements || crate::achieve::enabled(),
             SidebarGroup::Trainer => cheats,
             SidebarGroup::Developer => dev,
         })
@@ -6049,6 +7092,14 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
     if !visible_pages.contains(&active_page) {
         active_page = SidebarPage::Display;
         active_page.apply_to_state(state);
+    }
+    // Only the Keyboard & Mouse page keeps a key back from the menu and the
+    // title; leaving it (or searching, which hides the page) stops waiting.
+    if state.rebind.is_some()
+        && (state.tab != Tab::Keys || !state.global_search.trim().is_empty())
+    {
+        state.rebind = None;
+        super::input::capture_cancel();
     }
 
     super::feed::set_menu_open(super::overlay_active());
@@ -6325,7 +7376,21 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                             let changes = if !state.title_edits.is_empty() {
                                 std::mem::take(&mut state.title_edits)
                             } else {
-                                settings.as_ref().map(|s| s.knobs.iter().map(|k| (k.name, k.value)).collect()).unwrap_or_default()
+                                // "Apply Live" with nothing staged sends what
+                                // the title holds. The forced TAA 0 is the
+                                // layer's, not the user's choice, so it is
+                                // left out: a level sent from here would win
+                                // over the bypass from then on.
+                                settings
+                                    .as_ref()
+                                    .map(|s| {
+                                        s.knobs
+                                            .iter()
+                                            .filter(|k| !(k.name == super::taa::TAA && super::taa::bypassing()))
+                                            .map(|k| (k.name, k.value))
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default()
                             };
                             super::feed::request_title_settings(changes);
                             super::feed::force_title_settings();
@@ -6393,6 +7458,8 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                             Tab::Display => display_tab(ui, stats, state, &mut inspector),
                             Tab::Graphics => graphics_tab(ui, state, &mut inspector),
                             Tab::Overlay => overlay_tab(ui, state, &mut inspector),
+                            Tab::Keys => keys_tab(ui, state, &mut inspector),
+                            Tab::Achievements => achievements_tab(ui, state, &mut inspector),
                             Tab::Cheats => cheats_tab(ui, state, &mut inspector),
                             Tab::Tunables => tunables_tab(ui, state, &mut inspector),
                             Tab::Dev => dev_tab(ui, stats, actions, state, ambient_on, &mut inspector),
@@ -6629,6 +7696,7 @@ pub(crate) mod tests {
             commit_used: 52 << 30,
             commit_total: 80 << 30,
             translators: Some(Translators { calls: 61_000.0, ms: 14.2, lists: 23.0, abandoned: 0.1, late_lists: 0.4, late_ms: 1.3, latest_ms: 2.8 }),
+            file_io: Some(FileIo { active: 11.6, queued: 40, mb_per_s: 850.0 }),
             texture_queue: [4096, 12, 0, 3, 2],
             texture_uploads: (182_000, 31 << 30),
             pipelines_making: 2,
@@ -6683,6 +7751,43 @@ pub(crate) mod tests {
         assert_eq!(current_fps_cap_label(true, 10.0), "100 FPS  (10.0 ms)");
     }
 
+    #[test]
+    fn the_keyboard_page_lists_every_action_with_its_keys() {
+        let bindings = Bindings::built_in();
+        let rows = binding_rows(&bindings, None);
+        assert_eq!(rows.len(), BindAction::ALL.len());
+        assert_eq!(
+            rows.iter().map(|row| row.action).collect::<Vec<_>>(),
+            BindAction::ALL.to_vec()
+        );
+        let of = |action: BindAction| rows.iter().find(|row| row.action == action).unwrap();
+        assert_eq!(of(BindAction::Forward).keys, "W");
+        assert_eq!(of(BindAction::Sprint).keys, "Shift / \u{21b5}");
+        assert_eq!(of(BindAction::Shoot).keys, "LMB");
+        assert_eq!(of(BindAction::Jump).state, BindingState::Keys);
+        assert!(rows.iter().all(|row| !row.label.is_empty()));
+
+        // The action the page waits for says so, and only that one.
+        let waiting = binding_rows(&bindings, Some(BindAction::Jump));
+        let jump = waiting.iter().find(|row| row.action == BindAction::Jump).unwrap();
+        assert_eq!((jump.keys.as_str(), jump.state), ("Press a key\u{2026}", BindingState::Waiting));
+        assert_eq!(waiting.iter().filter(|row| row.state == BindingState::Waiting).count(), 1);
+
+        // An action with no key says that instead.
+        let mut cleared = Bindings::built_in();
+        cleared.set(BindAction::Jump, Vec::new());
+        let rows = binding_rows(&cleared, None);
+        let jump = rows.iter().find(|row| row.action == BindAction::Jump).unwrap();
+        assert_eq!((jump.keys.as_str(), jump.state), ("Unbound", BindingState::Unbound));
+
+        // A key the prompts have no picture for is still named, by its code.
+        let mut unnamed = Bindings::built_in();
+        unnamed.set(BindAction::Jump, vec![0x70]);
+        let rows = binding_rows(&unnamed, None);
+        let jump = rows.iter().find(|row| row.action == BindAction::Jump).unwrap();
+        assert_eq!(jump.keys, "0x70");
+    }
+
     /// Every HUD style and every drawer tab builds cleanly without panicking.
     #[test]
     fn every_tab_builds() {
@@ -6722,6 +7827,7 @@ pub(crate) mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut insp = InspectorInfo::default();
                 let mut actions = Vec::new();
+                achievements_tab(ui, &mut state, &mut insp);
                 cheats_tab(ui, &mut state, &mut insp);
                 tunables_tab(ui, &mut state, &mut insp);
                 dev_tab(ui, &stats, &mut actions, &mut state, true, &mut insp);
@@ -6729,6 +7835,7 @@ pub(crate) mod tests {
             });
         });
         assert!(!out.shapes.is_empty());
+        assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Achievements), crate::achieve::enabled());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Tunables), crate::live::DEV_MODE.get());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Dev), crate::live::DEV_MODE.get());
     }
@@ -6840,6 +7947,75 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn animated_achievement_toasts_render_cleanly_in_both_styles() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let entries = [
+            crate::achieve::Entry {
+                id: 1,
+                points: 20,
+                name: "Sound the Alarm!".to_owned(),
+                about: "Sample Xbox achievement.".to_owned(),
+                platinum: false,
+            },
+            crate::achieve::Entry {
+                id: 2,
+                points: 0,
+                name: "1 down, lots more to go!".to_owned(),
+                about: "Sample PS5 platinum.".to_owned(),
+                platinum: true,
+            },
+        ];
+        for entry in &entries {
+            for &t in &[0.02_f32, 0.25, 0.55, 1.0, 3.0, 5.7, 6.2] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))),
+                    ..Default::default()
+                };
+                let xbox_out = ctx.run(input.clone(), |ctx| {
+                    draw_xbox_toast(ctx, entry, t, 6.5);
+                });
+                let xbox_tris = ctx.tessellate(xbox_out.shapes, xbox_out.pixels_per_point);
+                assert!(!xbox_tris.is_empty(), "xbox toast produced no geometry at t={t}");
+
+                let ps5_out = ctx.run(input.clone(), |ctx| {
+                    draw_ps5_toast(ctx, entry, t.min(5.9), 6.0);
+                });
+                let ps5_tris = ctx.tessellate(ps5_out.shapes, ps5_out.pixels_per_point);
+                assert!(!ps5_tris.is_empty(), "ps5 toast produced no geometry at t={t}");
+
+                let steam_out = ctx.run(input, |ctx| {
+                    draw_steam_toast(ctx, entry, t.min(5.4), 5.5);
+                });
+                let steam_tris = ctx.tessellate(steam_out.shapes, steam_out.pixels_per_point);
+                assert!(!steam_tris.is_empty(), "steam toast produced no geometry at t={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn boot_welcome_decodes_embedded_logo_and_renders() {
+        let (w, h, rgba) = crate::achieve::decode_png_rgba(BOOT_LOGO_PNG)
+            .expect("embedded boot-logo.png should decode cleanly");
+        assert_eq!((w, h), (1358, 777));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        for &t in &[0.05_f32, 0.25, 0.5, 2.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                boot_welcome(ctx, t);
+            });
+            let tris = ctx.tessellate(out.shapes, out.pixels_per_point);
+            assert!(!tris.is_empty(), "boot_welcome produced no geometry at t={t}");
         }
     }
 }

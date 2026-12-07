@@ -37,7 +37,7 @@ const BEFORE: [u32; 4] = [1, 2, 3, 4];
 
 /// How the program names the nodes' memory.
 #[derive(Clone, Copy, PartialEq)]
-enum Descriptor {
+pub(super) enum Descriptor {
     /// The buffer's descriptor from the table.
     Table,
     /// Numbers, as the title builds it: dwords 0 and 1 (the base address
@@ -48,12 +48,12 @@ enum Descriptor {
 
 /// The descriptor the title builds for the 64-bit form: the whole address
 /// space, sorted boxes, barycentrics returned.
-const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
+pub(super) const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
 
 /// The program: per thread, the record's twelve operand dwords in v1-v12,
 /// the instruction's result in v13-v16 (under a lane mask of the threads
 /// whose record says so), stored to the UAV at 16 bytes a thread.
-fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
+pub(super) fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     let mut w = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -115,7 +115,7 @@ fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     w
 }
 
-fn native(words: &[u32]) -> NativeProgram {
+pub(super) fn native(words: &[u32]) -> NativeProgram {
     let table = |kind, at| UsedResource {
         kind,
         root: RootType::Table,
@@ -169,22 +169,9 @@ fn build(
 pub(super) fn build_compute_shader(
     native: &NativeProgram,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let st = structure::structure(&p).expect("structure");
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    let io = io::raise(&p, native).expect("io::raise");
-    let lowered = lower::lower(&lower::Parts {
-        native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-    })?;
+    let (lowered, res) = lower_compute_shader(native)?;
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -200,6 +187,30 @@ pub(super) fn build_compute_shader(
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     Ok((shader, res))
+}
+
+/// [`build_compute_shader`] before the translation is wrapped as a host
+/// shader: for a test that looks at what the lowering did (the reads it
+/// marked pure, its test-only counters).
+fn lower_compute_shader(
+    native: &NativeProgram,
+) -> Result<(lower::Lowered, resource::Resources), ShaderError> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })?;
+    Ok((lowered, res))
 }
 
 /// One thread's test: a node (by its index in the node list), the kind its
@@ -679,6 +690,26 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
         let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
         assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
         assert!(shader.root_uavs.contains(&super::SLOT_FAULTS));
+    }
+}
+
+/// The directory of title-memory copies (`SLOT_MEMORY`) is the host's own
+/// copy on the card, which only the host's copies ahead of a submission
+/// change: an entry reads the same all through a dispatch, whatever the
+/// program stores. The lowering marks its entry loads pure reads, so the
+/// optimiser reuses one across stores (the fault note of a page without a
+/// copy is one). PR #166 of `lobomfz/VIctory-xmem`, via the closed
+/// `xmem-windows-ports` branch.
+#[test]
+fn the_memory_directory_entry_is_a_pure_read() {
+    for wide in [true, false] {
+        let native = native(&program(wide, WHOLE));
+        let (lowered, _) = lower_compute_shader(&native).expect("lowers through the directory");
+        assert!(
+            lowered.pure_reads >= 1,
+            "wide: {wide}: the directory entry loads are pure reads (got {})",
+            lowered.pure_reads
+        );
     }
 }
 

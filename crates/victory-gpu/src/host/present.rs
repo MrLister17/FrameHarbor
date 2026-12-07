@@ -163,12 +163,17 @@ pub(super) struct Meter {
     #[cfg(feature = "diagnostics")]
     pub(super) copy_stats_frames: u64,
     pub(super) drawn: u64,
+    pub(super) last_frame_drawn: u64,
+    pub(super) last_sub_cpu_us: u64,
+    pub(super) last_sub_gpu_us: u64,
+    pub(super) last_pres_us: u64,
     pub(super) logged: std::time::Instant,
 }
 
 impl Meter {
     pub(super) fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
@@ -177,7 +182,11 @@ impl Meter {
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            drawn: crate::draw::drawn(),
+            drawn,
+            last_frame_drawn: drawn,
+            last_sub_cpu_us: SUBMISSION_US[0].load(Ordering::Relaxed),
+            last_sub_gpu_us: SUBMISSION_US[1].load(Ordering::Relaxed),
+            last_pres_us: PRESENT_US.load(Ordering::Relaxed),
             logged: now,
         }
     }
@@ -210,6 +219,30 @@ impl Meter {
         let now = std::time::Instant::now();
         let dt_ms = now.saturating_duration_since(self.last_frame).as_secs_f32() * 1000.0;
         self.last_frame = now;
+        if victory_core::logging::stats_enabled() {
+            let cur_drawn = crate::draw::drawn();
+            let cur_cpu = SUBMISSION_US[0].load(Ordering::Relaxed);
+            let cur_gpu = SUBMISSION_US[1].load(Ordering::Relaxed);
+            let cur_pres = PRESENT_US.load(Ordering::Relaxed);
+            let d_draws = cur_drawn.saturating_sub(self.last_frame_drawn);
+            let prep_ms = cur_cpu.saturating_sub(self.last_sub_cpu_us) as f64 / 1000.0;
+            let gpu_wait_ms = cur_gpu.saturating_sub(self.last_sub_gpu_us) as f64 / 1000.0;
+            let pres_ms = cur_pres.saturating_sub(self.last_pres_us) as f64 / 1000.0;
+            self.last_frame_drawn = cur_drawn;
+            self.last_sub_cpu_us = cur_cpu;
+            self.last_sub_gpu_us = cur_gpu;
+            self.last_pres_us = cur_pres;
+            if self.frames > 0 && dt_ms >= 50.0 {
+                let making = crate::pipeline::making();
+                let token = crate::frame::current();
+                meter_lines(move || {
+                    tracing::info!(
+                        target: victory_core::logging::STATS_TARGET,
+                        "stutter: frame={dt_ms:.1}ms (prep {prep_ms:.1}ms, gpu_wait {gpu_wait_ms:.1}ms, present {pres_ms:.1}ms) | draws={d_draws} | pipe_making={making} | token={token}"
+                    );
+                });
+            }
+        }
         if self.frame_ms.len() < 2048 {
             self.frame_ms.push(dt_ms);
         }
@@ -298,6 +331,7 @@ impl Meter {
                     "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note}"
                 );
             }
+            super::gpu_timings::line(frames);
             if !stats {
                 let _ = (copy_ms, copy_mb, texture_ms, texture_mb, back_mb, &samples);
                 #[cfg(feature = "diagnostics")]
@@ -333,10 +367,10 @@ impl Meter {
             );
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
+            super::prep_phase_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
-            super::gpu_timings::line(frames);
             upq::line(frames);
             rec::line(frames);
             joints::line(frames);
@@ -346,6 +380,9 @@ impl Meter {
             spans::line(frames);
             crate::shadow::back_line(frames);
             crate::shadow::kinds_line(frames);
+            if let Some(line) = crate::shadow::filter_line(frames) {
+                tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
+            }
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {
@@ -422,6 +459,8 @@ impl Meter {
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
                 crate::tiles::status();
+                // (Only with `VICTORY_HW_RT=1`.)
+                crate::hwrt::report_line(frames);
                 {
                     let [queued, due, away, partly, oldest] =
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
@@ -679,6 +718,17 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        self.present_planes_inner(texture, state, overlay, frame, true)
+    }
+
+    fn present_planes_inner(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        frame: u64,
+        allow_adjust: bool,
+    ) -> Option<bool> {
         aside::shown();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -692,8 +742,19 @@ impl Host {
                 crate::compose::view(&over_desc)?,
             ))
         });
+        // HDR10 (`VICTORY_HDR10`): the two-plane composite targets a 10-bit
+        // PQ back buffer, but only when the title's picture is 10-bit too
+        // (one that kept presenting 8-bit stays SDR). Without HDR10 the
+        // format is the 8-bit SDR one as before.
+        let hdr10_wanted = crate::hdr::hdr_requested() && crate::hdr::display_info().is_some();
+        let hdr10_target = hdr10_wanted
+            && matches!(swap_format(desc.Format), Some(f) if f == DXGI_FORMAT_R10G10B10A2_UNORM);
         let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
+            if hdr10_target {
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            } else {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            }
         } else {
             let Some(format) = swap_format(desc.Format) else {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
@@ -701,6 +762,14 @@ impl Host {
             };
             format
         };
+        // Live exposure (`VICTORY_EXPOSURE`) needs the picture drawn through
+        // a pass that adjusts it, not copied as it is.
+        let mut adjust = if allow_adjust && planes.is_none() && crate::compose::exposure_active() {
+            crate::compose::view(&desc)
+        } else {
+            None
+        };
+        let mut want_composer = planes.is_some() || adjust.is_some();
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
@@ -714,13 +783,18 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        if planes.is_some() && p.composer.is_none() {
+        if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
-                    drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    if planes.is_some() {
+                        tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
+                        drop(presenter);
+                        return self.present_planes_inner(texture, state_u32, None, frame, false);
+                    }
+                    tracing::warn!(error = %e, "exposure composer not made; copying picture directly");
+                    adjust = None;
+                    want_composer = false;
                 }
             }
         }
@@ -786,6 +860,9 @@ impl Host {
                     if let Some(fg) = p.dlss_fg.as_mut() {
                         fg.resized((buffer_width, buffer_height), format);
                     }
+                    // Resizing makes the buffers again: an HDR10 color space
+                    // set before must be set again for the new ones.
+                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width = buffer_width,
                         height = buffer_height,
@@ -803,13 +880,17 @@ impl Host {
                 }
             }
         }
-        if planes.is_some() && p.composer.is_none() {
+        if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
-                    drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    if planes.is_some() {
+                        tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
+                        drop(presenter);
+                        return self.present_planes_inner(texture, state_u32, None, frame, false);
+                    }
+                    tracing::warn!(error = %e, "exposure composer not made after resize; copying picture directly");
+                    adjust = None;
                 }
             }
         }
@@ -824,7 +905,7 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let (save, read_now) = crate::capture::present_plan(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             let slot = if late_free_present() && !read_now {
@@ -845,6 +926,9 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // Whether the title itself presented two planes (the Series S
+            // profile): the frame generation's base is then the first one.
+            let two_plane = planes.is_some();
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
@@ -865,12 +949,14 @@ impl Host {
                         [(texture, base_fmt), (over, over_fmt)],
                         &back,
                         (width, height),
+                        (0, 0),
+                        crate::compose::Mode::Compose,
                     ) {
                         copy.close();
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes_inner(texture, state_u32, None, frame, false);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -889,6 +975,61 @@ impl Host {
                     }
                     if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
+                    }
+                    post.push(transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ));
+                    list.ResourceBarrier(&post);
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(base_fmt) = adjust {
+                if let Some(composer) = p.composer.as_mut() {
+                    // Borderless: black around the picture, which is drawn at
+                    // its own size in the middle.
+                    let at = boxed.map_or((0, 0), |(_, at)| at);
+                    let mut pre = Vec::with_capacity(2);
+                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                    }
+                    pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                    list.ResourceBarrier(&pre);
+                    if let (Some(_), Some(heap)) = (boxed, p.clear_view.as_ref()) {
+                        let view = heap.GetCPUDescriptorHandleForHeapStart();
+                        self.device.CreateRenderTargetView(&back, None, view);
+                        list.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0], None);
+                    }
+                    let compose_slot = slot.map_or(0, |i| i + 1);
+                    if let Err(err) = composer.record(
+                        self,
+                        compose_slot,
+                        list,
+                        [(texture, base_fmt), (texture, base_fmt)],
+                        &back,
+                        (width, height),
+                        at,
+                        crate::compose::Mode::Adjust,
+                    ) {
+                        copy.close();
+                        drop(back);
+                        drop(presenter);
+                        tracing::warn!(%err, "could not record the exposure pass; this frame is not presented");
+                        return None;
+                    }
+                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            frame,
+                            exposure_ev = crate::live::EXPOSURE.get(),
+                            "display output: applying the live exposure to the picture"
+                        );
+                    }
+                    let mut post = Vec::with_capacity(2);
+                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                     }
                     post.push(transition(
                         &back,
@@ -958,7 +1099,7 @@ impl Host {
                 }
             }
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = save
                 .then(|| {
                     if composed {
                         list.ResourceBarrier(&[transition(
@@ -1025,7 +1166,7 @@ impl Host {
                 // Two planes composed (Series S: the title's UI is on a display
                 // plane of its own): the base plane is the picture without the
                 // UI, back in `state` after the composite.
-                let base = composed.then_some((texture, state));
+                let base = (two_plane && composed).then_some((texture, state));
                 let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format, base);
                 fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
             });
@@ -1035,7 +1176,7 @@ impl Host {
                 let (x, y) = at.unwrap_or((0, 0));
                 let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
                 // (The base plane as the HUD-less picture, as for FidelityFX above.)
-                let base = composed.then_some((texture, state));
+                let base = (two_plane && composed).then_some((texture, state));
                 let hudless = dlss_fg.hudless_buffer(self, copy, (width, height), at, buffer_size, format, base);
                 let ui_tex = if hudless.is_none() && p.panel.showing() {
                     dlss_fg.overlay_texture(&self.device, buffer_size, format)
@@ -1115,9 +1256,7 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
             #[cfg(feature = "diagnostics")]
-            if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
-            }
+            crate::capture::complete(frame, capture);
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
@@ -1151,6 +1290,41 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Lets the swap chain, frame generation, and what presents with them go
+    /// before Streamline is shut down at process exit
+    /// ([`crate::host::release_presenter_for_shutdown`]): DLSS-G is turned off
+    /// while its proxied swap chain is still alive, the GPU work submitted is
+    /// waited for when `settle` (not when the device was removed), FFX frame
+    /// generation is retired while the swap chain still lives, and the presenter
+    /// is dropped before `slShutdown` (Streamline's guide asks for the app's
+    /// swap chains to be released first). `false` when the presenter's lock
+    /// could not be had at once (another thread is presenting; the exit hook
+    /// runs before the loader ends the title's threads): nothing is dropped
+    /// then.
+    pub(super) fn drop_presenter_for_shutdown(&self, settle: bool) -> bool {
+        let Ok(mut presenter) = self.presenter.try_lock() else {
+            return false;
+        };
+        let Some(p) = presenter.as_mut() else {
+            return true;
+        };
+        if let Some(fg) = p.dlss_fg.as_mut() {
+            fg.resizing();
+        }
+        if settle && !crate::host::settle_quietly(WHY_SYNC) {
+            tracing::warn!(
+                "process exit: GPU work could not be waited for (a thread ended in a submission); letting the presenter go anyway"
+            );
+        }
+        // FSR frame generation retires while the swap chain and its textures
+        // are still alive, as at a resize.
+        if let Some(fg) = p.framegen.as_mut() {
+            fg.resizing();
+        }
+        *presenter = None;
+        true
     }
 
     pub(super) fn presenter(
@@ -1222,6 +1396,9 @@ impl Host {
                 })
             });
             let (framegen, dlss_fg, swap_chain) = made?;
+            // HDR10 (`VICTORY_HDR10`): the swap chain's color space, SDR left
+            // exactly as Windows made it.
+            crate::hdr::apply_swap_chain(&swap_chain, format);
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();

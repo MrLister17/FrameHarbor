@@ -68,7 +68,7 @@ packages it as `FrameHarbor.exe` with usage notes, license, source commit and
 a separate SHA-256 checksum. The preview is unsigned and does not bundle game
 files. ReVIctory and FrameHarbor currently share their user settings and cache.
 In the runner's
-**Settings → Engine & Memory**, turn on **FrameHarbor Low Memory**. The profile uses about
+**Settings → Upscaling & Quality**, turn on **FrameHarbor Low Memory**. The profile uses about
 half the detected logical CPUs for DirectStorage (at most eight, six on a 12-thread
 CPU), runs those workers below normal priority, enables adaptive catch-up, and
 retains at most 4 MiB per reusable scratch buffer. It also targets 128 MiB
@@ -79,7 +79,7 @@ the selected streaming path. The scratch cap applies to the software-page-table
 path; the legacy path already uses temporary buffers. Fewer workers or smaller
 caches can increase texture pop-in or loading time. Turn the preset off to go back.
 
-For diagnosis or to isolate one change, use **Settings → Engine & Memory → Launch Overrides**.
+For diagnosis or to isolate one change, use **Settings → Launch Overrides**.
 Explicit overrides win over the preset:
 
 | Override | Effect |

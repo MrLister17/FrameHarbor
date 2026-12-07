@@ -201,8 +201,7 @@ pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option
         return nothing_new_soft(first, last, ranged);
     }
     let known = published(start, end);
-    let j = journal();
-    if !known && !j.ahead.holds(first, last) && !local_ahead_holds(first, last) {
+    if !known && !local_ahead_holds(first, last) && !journal().ahead.holds(first, last) {
         return Some(false);
     }
     if ranged == 0 || !quick_clean() {
@@ -1173,6 +1172,32 @@ fn same_watch_reservation(res: Option<(usize, usize)>, has_watched: bool, last: 
     }
 }
 
+/// Coalesces overlapping and same-64 KiB-page ranges so `ask_ahead` and
+/// `ask_once` never process redundant overlapping spans, while preserving
+/// boundaries between separate `VirtualAlloc` regions.
+pub(crate) fn coalesce_ask_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges.iter().copied().filter(|&(a, b)| a < b).collect();
+    }
+    let mut sorted: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
+    if sorted.len() <= 1 {
+        return sorted;
+    }
+    sorted.sort_unstable_by_key(|&(a, _)| a);
+    let mut write = 0;
+    for read in 1..sorted.len() {
+        let (a, b) = sorted[read];
+        if a < sorted[write].1 || a / PAGE == (sorted[write].1 - 1) / PAGE {
+            sorted[write].1 = sorted[write].1.max(b);
+        } else {
+            write += 1;
+            sorted[write] = (a, b);
+        }
+    }
+    sorted.truncate(write + 1);
+    sorted
+}
+
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     // The submission's one asking stands ([`ask_once`]): what it does not
@@ -1180,8 +1205,9 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     if journal().kept {
         return;
     }
-    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    let asked_of = ranges
+    let merged = coalesce_ask_ranges(ranges);
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
+    let asked_of = merged
         .iter()
         // Not view memory known by its bits or soft-page ranges: the kernel
         // would refuse the asking (and, asked together with others, theirs).
@@ -1481,9 +1507,10 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 
 /// Single-pass coalesced + singleton asking while [`Asking::hold_all`] is held.
 fn ask_once_held(ranges: &[(usize, usize)]) {
-    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    let merged = coalesce_ask_ranges(ranges);
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
     pieces.extend(
-        ranges
+        merged
             .iter()
             .filter(|r| {
                 r.0 < r.1
@@ -3124,9 +3151,9 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     if count.load(Relaxed) + weight > crate::titlewrite::MOST {
         return Beside::Full;
     }
-    // No mapping changes until all is told: a view of the page that came
-    // after the look at them would not be.
-    let Some(_reading) = title_memory_reading_now() else {
+    // No mapping of the block changes until all is told: a view of its page
+    // that came after the look at them would not be.
+    let Some(_reading) = title_memory_reading_now_of(block * BLOCK, BLOCK) else {
         return Beside::Cannot;
     };
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
@@ -3403,25 +3430,37 @@ fn known_holes() -> bool {
 
 /// `MEMORY_REGION_INFORMATION` (ntddk, class `MemoryRegionInformationEx = 7`).
 #[repr(C)]
-#[derive(Default)]
-struct RegionInfo {
-    allocation_base: usize,
-    allocation_protect: u32,
-    region_type: u32,
-    region_size: usize,
-    commit_size: usize,
+#[derive(Default, Clone, Copy)]
+pub(crate) struct RegionInfo {
+    pub(crate) allocation_base: usize,
+    pub(crate) allocation_protect: u32,
+    pub(crate) region_type: u32,
+    pub(crate) region_size: usize,
+    pub(crate) commit_size: usize,
     partition_id: usize,
     node_preference: usize,
 }
 
-const REGION_PRIVATE: u32 = 1 << 0;
-const REGION_PLACEHOLDER: u32 = 1 << 8;
+pub(crate) const REGION_PRIVATE: u32 = 1 << 0;
+pub(crate) const REGION_MAPPED_PAGEFILE: u32 = 1 << 3;
+pub(crate) const REGION_PLACEHOLDER: u32 = 1 << 8;
+
+/// Release-mode `VirtualProtect` timing (`[ns, calls]`) across `protect_here`
+/// and `protect_aliases_batch` for `prep breakdown per frame`.
+static VP_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn vp_stats() -> [u64; 2] {
+    [
+        VP_STATS[0].swap(0, std::sync::atomic::Ordering::Relaxed),
+        VP_STATS[1].swap(0, std::sync::atomic::Ordering::Relaxed),
+    ]
+}
 
 /// VAD-level region query via `NtQueryVirtualMemory(MemoryRegionInformationEx)`:
 /// O(log V) kernel lookup (~1 us) that does NOT walk 4 KiB page tables, unlike
 /// `VirtualQuery` which walks PTEs to the end of a region (1-2 ms in the
 /// title's 24 GiB graphics pools). Returns `None` for `MEM_FREE` addresses.
-fn query_region(block: usize) -> Option<RegionInfo> {
+pub(crate) fn query_region_addr(addr: usize) -> Option<RegionInfo> {
     #[link(name = "ntdll", kind = "raw-dylib")]
     unsafe extern "system" {
         fn NtQueryVirtualMemory(
@@ -3440,7 +3479,7 @@ fn query_region(block: usize) -> Option<RegionInfo> {
     let status = unsafe {
         NtQueryVirtualMemory(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),
-            (block * BLOCK) as *const _,
+            addr as *const _,
             MEMORY_REGION_INFORMATION_EX,
             (&raw mut region).cast(),
             size_of::<RegionInfo>(),
@@ -3448,6 +3487,10 @@ fn query_region(block: usize) -> Option<RegionInfo> {
         )
     };
     (status >= 0).then_some(region)
+}
+
+fn query_region(block: usize) -> Option<RegionInfo> {
+    query_region_addr(block * BLOCK)
 }
 
 #[cfg(test)]
@@ -3743,9 +3786,23 @@ struct Guards {
     /// these are looked up.) ([`ALIASED_BLOCKS`], as `protected`.)
     aliased: &'static Blocks,
     /// Blocks opened by a write fault, and when ([`rest`]); and how hot each
-    /// is ([`hot_rest`]). Behind a lock of its own: faults note in it holding
-    /// [`GUARDS`] shared.
-    opened: Mutex<std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>>,
+    /// is ([`hot_rest`]). Sharded by `block % OPENED_SHARDS` to avoid global
+    /// mutex contention across parallel refresh workers.
+    opened: [OpenedShard; OPENED_SHARDS],
+}
+
+/// Number of cache-line-aligned shards for [`Guards::opened`].
+const OPENED_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct OpenedShard(Mutex<std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>>);
+
+impl OpenedShard {
+    const fn new() -> Self {
+        Self(Mutex::new(std::collections::HashMap::with_hasher(
+            std::hash::BuildHasherDefault::new(),
+        )))
+    }
 }
 
 /// When a write fault opened a block, and how often it had been written again
@@ -3754,20 +3811,34 @@ struct Guards {
 struct Opened {
     at: std::time::Instant,
     hot: u8,
+    /// How many times in a row it was written late ([`HOT_ENTER`]) and kept
+    /// its heat all the same ([`HOT_FORGIVEN`]).
+    late: u8,
 }
 
 /// How long a block the title writes again soon after each time it is taken
 /// rests at most (renderer port #6, `VICTORY_GUARD_HOT=<ms>`; unset or 0:
 /// off, [`rest`] for all). A block opened by a fault within its rest and
-/// [`HOT_GRACE`] more after it last was rests twice as long the next time, up
-/// to this (with per-block phase jitter so blocks opened on the same frame do
-/// not expire in a synchronized `VirtualProtect` storm); one written after a
+/// [`HOT_ENTER`] more after it last was rests twice as long the next time, up
+/// to this; a hot one opened within [`HOT_GRACE`] rests as long as it did
+/// (with per-block phase jitter so blocks opened on the same frame do not
+/// expire in a synchronized `VirtualProtect` storm); one written after a
 /// longer pause steps down gently before resetting to [`rest`]. Such a block
 /// is told as written at every asking while it rests (as a resting block
 /// always was), so what is missed is nothing; what it costs is a look at its
 /// bytes at every refresh of a copy over it instead of a protection change and
 /// a fault each time.
 const HOT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+/// How soon after its rest a block must be written again to grow hotter
+/// (about a frame and a half: only a block written nearly every frame gains
+/// from resting, since a resting block is told as written, and every copy
+/// over it refreshed, at every asking). [`HOT_GRACE`] only keeps the heat a
+/// block already has; it neither makes a cold block hot nor a hot one hotter.
+const HOT_ENTER: std::time::Duration = std::time::Duration::from_millis(50);
+/// How many late writes in a row a hot block is forgiven (a hitch is a frame
+/// or two; a block late every time is one written every few frames, which a
+/// burst of writes once made hot and nothing else would ever cool).
+const HOT_FORGIVEN: u8 = 2;
 const HOT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn hot_rest() -> std::time::Duration {
@@ -3883,29 +3954,37 @@ fn kernel_left_alone_in(from: usize, to: usize) -> Vec<(usize, usize)> {
 }
 
 /// Blocks (first, past the last) the runtime has unmapped in a change not yet
-/// done ([`title_memory_unmapping`], [`title_memory_splitting`]). Kept behind
-/// its own lock + atomic count (same `SeqCst` protocol as [`KERNEL_WRITES`])
-/// so streaming remaps never take [`GUARDS`] exclusively or stall refresh
-/// threads.
-static CHANGING_RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// done ([`title_memory_unmapping`], [`title_memory_splitting`]), each with
+/// the change's number: a change gives up only its own blocks when it ends
+/// ([`remove_changing_ranges`]), not those of another change still under way.
+/// Kept behind its own lock + atomic count (same `SeqCst` protocol as
+/// [`KERNEL_WRITES`]) so streaming remaps never take [`GUARDS`] exclusively
+/// or stall refresh threads.
+static CHANGING_RANGES: RwLock<Vec<(u64, usize, usize)>> = RwLock::new(Vec::new());
 static CHANGING_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn add_changing_range(first: usize, last: usize) {
+/// Blocks `change` (a [`Remapping`]'s number) has unmapped so far, joined
+/// with that change's last ones when they meet.
+fn add_changing_range(change: u64, first: usize, last: usize) {
     if first >= last {
         return;
     }
     let mut ranges = CHANGING_RANGES.write().unwrap_or_else(|e| e.into_inner());
     match ranges.last_mut() {
-        Some(before) if before.1 == first => before.1 = last,
-        _ => ranges.push((first, last)),
+        Some(before) if before.0 == change && before.2 == first => before.2 = last,
+        _ => ranges.push((change, first, last)),
     }
     CHANGING_ACTIVE.store(ranges.len(), std::sync::atomic::Ordering::SeqCst);
 }
 
-fn clear_changing_ranges() {
+/// The blocks of `change` only: another change under way keeps its own.
+fn remove_changing_ranges(change: u64) {
     let mut ranges = CHANGING_RANGES.write().unwrap_or_else(|e| e.into_inner());
-    ranges.clear();
-    CHANGING_ACTIVE.store(0, std::sync::atomic::Ordering::SeqCst);
+    let before = ranges.len();
+    ranges.retain(|&(of, _, _)| of != change);
+    if ranges.len() != before {
+        CHANGING_ACTIVE.store(ranges.len(), std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn changing_left_alone(block: usize) -> bool {
@@ -3916,7 +3995,7 @@ fn changing_left_alone(block: usize) -> bool {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .any(|&(first, last)| (first..last).contains(&block))
+        .any(|&(_, first, last)| (first..last).contains(&block))
 }
 
 /// Whether `block` is currently being written by the kernel OR remapped by the
@@ -3931,7 +4010,7 @@ fn left_alone_in(from: usize, to: usize) -> Vec<(usize, usize)> {
     let mut parts = kernel_left_alone_in(from, to);
     if CHANGING_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) != 0 {
         let ranges = CHANGING_RANGES.read().unwrap_or_else(|e| e.into_inner());
-        for &(first, last) in ranges.iter() {
+        for &(_, first, last) in ranges.iter() {
             let (a, b) = (first.max(from), last.min(to));
             if a < b {
                 parts.push((a, b));
@@ -3957,7 +4036,7 @@ impl Guards {
         if rest.is_zero() || !RESTING.has(block) {
             return false;
         }
-        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        let opened = self.opened[block % OPENED_SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
         let resting = opened.get(&block).is_some_and(|o| {
             let elapsed = o.at.elapsed();
             let longer = o.rest(block, rest).min(cap.max(rest));
@@ -3980,41 +4059,56 @@ impl Guards {
 
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
-        const MANY: usize = 1 << 14;
+        const MANY_PER_SHARD: usize = (1 << 14) / OPENED_SHARDS;
         let rest = rest();
         RESTING.set(block);
-        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        if opened.len() >= MANY {
+        let mut opened = self.opened[block % OPENED_SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
+        if opened.len() >= MANY_PER_SHARD {
             let max_hot = hot_rest().saturating_mul(5) / 4;
             let keep = HOT_GRACE.max(max_hot + HOT_COOLDOWN);
             opened.retain(|_, o| o.at.elapsed() < keep);
-            if opened.len() >= MANY {
+            if opened.len() >= MANY_PER_SHARD {
                 opened.clear();
             }
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         let now = std::time::Instant::now();
-        let hot = if hot_rest().is_zero() {
-            0
+        let (hot, late) = if hot_rest().is_zero() {
+            (0, 0)
         } else {
             match opened.get(&block) {
-                // Written again within its rest plus `HOT_GRACE` (250 ms, wide
-                // enough that a single heavy frame / loading hitch cannot kick
-                // hot blocks back to 0 and trigger a VirtualProtect death
-                // spiral): hotter.
-                Some(o) if now.duration_since(o.at) < o.rest(block, rest) + HOT_GRACE => {
-                    port6_count(P6_HOT, 1);
-                    o.hot.max(1).saturating_add(1).min(16)
+                Some(o) => {
+                    // How long after its rest ended the block was written.
+                    let late = now.duration_since(o.at).saturating_sub(o.rest(block, rest));
+                    // (`VICTORY_HOT_ENTER=0`: `HOT_GRACE` for growing hotter
+                    // too and any number forgiven, as it was, to measure one
+                    // against the other.)
+                    let narrow = crate::toggled!("VICTORY_HOT_ENTER");
+                    if late < if narrow { HOT_ENTER } else { HOT_GRACE } {
+                        // Written again right after its rest: hotter.
+                        port6_count(P6_HOT, 1);
+                        (o.hot.max(1).saturating_add(1).min(16), 0)
+                    } else if narrow && o.late >= HOT_FORGIVEN {
+                        (0, 0)
+                    } else if o.hot > 0 && late < HOT_GRACE {
+                        // A hot block written again within `HOT_GRACE` (250 ms,
+                        // wide enough that a single heavy frame / loading
+                        // hitch cannot kick hot blocks back to 0 and trigger a
+                        // VirtualProtect death spiral): as hot as it was.
+                        (o.hot, o.late.saturating_add(1))
+                    } else if o.hot > 1 && late < HOT_COOLDOWN {
+                        // Written again after a longer pause (< 1 s past
+                        // rest): step down gently instead of snapping
+                        // straight back to 0.
+                        (o.hot - 1, o.late.saturating_add(1))
+                    } else {
+                        (0, 0)
+                    }
                 }
-                // Written again after a longer pause (< 1 s past rest): step
-                // down gently instead of snapping straight back to 0.
-                Some(o) if o.hot > 1 && now.duration_since(o.at) < o.rest(block, rest) + HOT_COOLDOWN => {
-                    o.hot - 1
-                }
-                _ => 0,
+                None => (0, 0),
             }
         };
-        opened.insert(block, Opened { at: now, hot });
+        opened.insert(block, Opened { at: now, hot, late });
     }
 }
 
@@ -4027,7 +4121,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     held: Blocks::new(),
     foreign: Blocks::new(),
     aliased: &ALIASED_BLOCKS,
-    opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
+    opened: [const { OpenedShard::new() }; OPENED_SHARDS],
 });
 
 /// [`Guards::protected`] and [`Guards::aliased`], atomic words as all the
@@ -4333,6 +4427,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
+    let rest = rest();
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
             if g.clean.count_union_in(&g.held, first, last) == last - first && !BESIDE.any(first, last) {
@@ -4340,16 +4435,33 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
         };
-        // (Renderer port #6: shared, a look only. A block a fault opens
-        // meanwhile was clean, read-only and unwritten when looked at.)
-        let unsure = if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) };
-        match unsure {
-            Some(unsure) => unsure,
-            None => {
-                // Nothing written, mapped or new since the range was last taken.
-                #[cfg(feature = "diagnostics")]
-                tally(3, 1);
-                return Some(Vec::new());
+        if port_guard() {
+            // Keep the single shared `GUARDS` lock straight into `guard_shared_held`
+            // on the common path where no uncommitted holes need out-of-lock queries.
+            let g = guards_timed_shared();
+            match of(&g) {
+                None => {
+                    #[cfg(feature = "diagnostics")]
+                    tally(3, 1);
+                    return Some(Vec::new());
+                }
+                Some(unsure) if unsure.is_empty() => {
+                    if !VIEWS.all(first, last) {
+                        (first..last).for_each(|block| VIEWS.set(block));
+                    }
+                    return Some(guard_shared_held(g, first, last, &[], rest));
+                }
+                Some(unsure) => unsure,
+            }
+        } else {
+            match of(&guards_timed()) {
+                Some(unsure) => unsure,
+                None => {
+                    // Nothing written, mapped or new since the range was last taken.
+                    #[cfg(feature = "diagnostics")]
+                    tally(3, 1);
+                    return Some(Vec::new());
+                }
             }
         }
     };
@@ -4368,7 +4480,6 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
         }
     }
-    let rest = rest();
     if port_guard() {
         // (Renderer port #6: known for a view from now on.)
         if !VIEWS.all(first, last) {
@@ -4443,10 +4554,19 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
+    guard_shared_held(guards_timed_shared(), first, last, came, rest)
+}
+
+fn guard_shared_held(
+    g: std::sync::RwLockReadGuard<'static, Guards>,
+    first: usize,
+    last: usize,
+    came: &[(usize, bool)],
+    rest: std::time::Duration,
+) -> Vec<usize> {
     if !came.is_empty() {
         // `absent` and `foreign` are both atomic bitsets and `Asking::hold(first, last)`
         // keeps other askings off this range: no exclusive `GUARDS` lock needed.
-        let g = guards_timed_shared();
         for &(block, view) in came {
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
@@ -4454,7 +4574,6 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         }
     }
     port6_count(P6_GUARDS, 1);
-    let g = guards_timed_shared();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     let mut written = Vec::new();
@@ -4548,6 +4667,26 @@ fn is_view(start: usize, end: usize) -> bool {
     let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
     let mut at = start;
     loop {
+        if let Some(region) = query_region_addr(at) {
+            let is_placeholder = region.region_type & REGION_PLACEHOLDER != 0;
+            if !is_placeholder && region.region_type & REGION_MAPPED_PAGEFILE != 0 {
+                return true;
+            }
+            if !is_placeholder && region.region_type & REGION_PRIVATE != 0 && region.commit_size >= region.region_size {
+                return false;
+            }
+            if is_placeholder || (region.region_type & REGION_PRIVATE != 0 && region.commit_size == 0) {
+                if !holes {
+                    return false;
+                }
+                let next = region.allocation_base.saturating_add(region.region_size);
+                if next <= at || next >= end {
+                    return true;
+                }
+                at = next;
+                continue;
+            }
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -4777,15 +4916,17 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
     let protect_one = |pos: usize, results: &mut [(bool, bool)]| {
         let block = blocks[pos];
         let mut old = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
         let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+        let vp_ns = started.elapsed().as_nanos() as u64;
+        VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
+        VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         guard_class(block, 1);
         #[cfg(feature = "diagnostics")]
         {
             tally(5, 1);
-            tally(8, started.elapsed().as_nanos() as u64);
+            tally(8, vp_ns);
         }
         if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
             #[cfg(test)]
@@ -4814,7 +4955,6 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
         } else {
             let from = blocks[need_vp[i]];
             let mut old = 0;
-            #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
             // SAFETY: title view memory; only its protection changes.
             let done = unsafe {
@@ -4825,8 +4965,11 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
                     &mut old,
                 ) != 0
             };
+            let vp_ns = started.elapsed().as_nanos() as u64;
+            VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
+            VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            tally(8, started.elapsed().as_nanos() as u64);
+            tally(8, vp_ns);
             if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
                 guard_class(from, run_len);
                 #[cfg(feature = "diagnostics")]
@@ -5472,7 +5615,6 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
@@ -5490,13 +5632,16 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
         }
+        let vp_ns = started.elapsed().as_nanos() as u64;
+        VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
+        VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if done || to - from == 1 {
             guard_class(from, to - from);
             #[cfg(feature = "diagnostics")]
             tally(5, (to - from) as u64);
         }
         #[cfg(feature = "diagnostics")]
-        tally(8, started.elapsed().as_nanos() as u64);
+        tally(8, vp_ns);
         done
     };
     let note = |g: &Guards, from: usize, to: usize| {
@@ -6049,11 +6194,8 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     }
     // Note changing ranges FIRST (SeqCst) so no concurrent shared guard starts
     // protecting them while we open.
-    if CHANGING.get().0 {
-        CHANGING.set((true, true));
-        for &other in &others {
-            add_changing_range(other / BLOCK, other / BLOCK + 1);
-        }
+    for &other in &others {
+        note_changing_range(other / BLOCK, other / BLOCK + 1);
     }
     if port_guard() {
         let g = guards_shared();
@@ -6080,8 +6222,8 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     }
 }
 
-/// Held shared by a read of title memory in place, and alone by the runtime
-/// while it changes what title memory shows.
+/// Reads of title memory in place under way, and changes of its mapping, by
+/// the bytes they touch ([`Spans`]).
 ///
 /// The runtime does not change a mapping in one step. To unmap one page of
 /// a view it unmaps the whole view and maps what stays again
@@ -6092,31 +6234,243 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// run 74 in the hash before it, both under `Staging::refresh_now`, which
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
-/// does.
-static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// does, and holding only the bytes touched keeps unrelated reads and
+/// changes going.
+///
+/// With one lock over all of title memory each texture refresh waited for
+/// every change of mapping anywhere, and each change for the refresh under
+/// way. While the world streams in the title changes mappings 650-1,100
+/// times a frame, many a page at a time (`XMemMapPhysicalPagesScatter`
+/// maps each page on its own). With the one lock the refreshes waited 203
+/// ms of an 801 ms frame for title memory to hold still; holding only the
+/// bytes touched, 0 ms of a 486 ms frame (medians, a pair of runs).
+///
+/// A whole-address-space read or change is the one range `(0, usize::MAX)`
+/// ([`title_memory_reading`], [`title_memory_remapping`]): kept for tests
+/// and for a caller that truly holds all of title memory; the runtime's
+/// paths narrow what they touch ([`title_memory_remapping_of`]).
+///
+/// A read registers its one range; a change of mapping the ranges of the
+/// bytes it changes (a page-mapping copy may change many pages at once). A
+/// read waits while a change's bytes meet its own; a change waits while a
+/// read's bytes meet its own, or a change already under way does. A change
+/// that is only waiting still keeps reads out of its bytes, so that one read
+/// after another cannot keep it waiting.
+///
+/// The cost is by the readers and changes there are at once, not by the
+/// bytes: a read is 24 bytes (its number and two ends) and a change 40 and
+/// 16 a range. They leave on drop; the two vectors keep the room they grew
+/// to, so this is the most there ever were, a few hundred bytes in game.
+/// Waiting is on [`SPANS`] and [`SPANS_LEFT`], a mutex and a condition
+/// variable taken for a few pushes and comparisons, not for the read or the
+/// change, so reads of bytes that do not meet still go on in parallel.
+struct Spans {
+    /// To tell them apart.
+    next: u64,
+    /// Reads under way: number, start and end.
+    reads: Vec<(u64, usize, usize)>,
+    /// Changes: number, the ranges they change, and whether under way (else
+    /// waiting for the reads over those bytes to end; no read begins over
+    /// them meanwhile).
+    changes: Vec<Change>,
+    /// Threads waiting on [`SPANS_LEFT`].
+    waiting: usize,
+}
 
-/// What the runtime holds while it changes what title memory shows
-/// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+/// A change of mapping in [`Spans`]: its number, the ranges of title memory
+/// whose mapping it changes, and whether it is under way.
+struct Change {
+    id: u64,
+    ranges: Vec<(usize, usize)>,
+    under_way: bool,
+}
 
-impl Drop for Remapping {
-    fn drop(&mut self) {
-        // The change is done: what is there now may be guarded.
-        if CHANGING.replace((false, false)).1 {
-            clear_changing_ranges();
-        }
-        CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+impl Change {
+    /// Whether the change touches a byte of `[at, end)`.
+    fn meets(&self, at: usize, end: usize) -> bool {
+        self.ranges.iter().any(|&(start, stop)| meet(start, stop, at, end))
     }
 }
 
-/// How often the runtime began or ended a change of what title memory
-/// shows: odd while one is under way.
-static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SPANS: Mutex<Spans> = Mutex::new(Spans { next: 0, reads: Vec::new(), changes: Vec::new(), waiting: 0 });
+
+/// Told when a read or a change ends while a thread waits.
+static SPANS_LEFT: Condvar = Condvar::new();
+
+fn spans() -> std::sync::MutexGuard<'static, Spans> {
+    SPANS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits until a read or a change ends.
+fn spans_wait(mut s: std::sync::MutexGuard<'static, Spans>) -> std::sync::MutexGuard<'static, Spans> {
+    s.waiting += 1;
+    let mut s = SPANS_LEFT.wait(s).unwrap_or_else(|e| e.into_inner());
+    s.waiting -= 1;
+    s
+}
+
+/// Whether `[a, b)` and `[c, d)` share a byte.
+fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
+    a < d && c < b
+}
+
+/// The ranges of `ranges` that are not empty, sorted and with those that
+/// meet or touch joined, so that a change holds each stretch once.
+fn merged(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(start, stop)| start < stop).collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (start, stop) in sorted {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(stop),
+            _ => out.push((start, stop)),
+        }
+    }
+    out
+}
+
+/// A read of `[at, end)` under way in [`SPANS`]: waits for no change of
+/// mapping to touch those bytes, then notes the read.
+fn begin_read(at: usize, end: usize) -> Span {
+    let mut s = spans();
+    while s.changes.iter().any(|c| c.meets(at, end)) {
+        s = spans_wait(s);
+    }
+    s.next += 1;
+    let id = s.next;
+    s.reads.push((id, at, end));
+    Span(id, false)
+}
+
+/// [`begin_read`] if no change of mapping touches `[at, end)` now: `None`
+/// while one does (or waits to).
+fn begin_read_now(at: usize, end: usize) -> Option<Span> {
+    let mut s = spans();
+    if s.changes.iter().any(|c| c.meets(at, end)) {
+        return None;
+    }
+    s.next += 1;
+    let id = s.next;
+    s.reads.push((id, at, end));
+    Some(Span(id, false))
+}
+
+/// A change of the mapping of `ranges` under way in [`SPANS`]: waits for no
+/// read to be under way over those bytes, and for no change already under
+/// way to touch them, then notes the change.
+fn begin_change(ranges: &[(usize, usize)]) -> Span {
+    let ranges = merged(ranges);
+    let mut s = spans();
+    s.next += 1;
+    let id = s.next;
+    s.changes.push(Change { id, ranges: ranges.clone(), under_way: false });
+    while s.reads.iter().any(|r| ranges.iter().any(|&(start, stop)| meet(r.1, r.2, start, stop)))
+        || s.changes.iter().any(|c| {
+            c.id != id && c.under_way && c.ranges.iter().any(|&(start, stop)| ranges.iter().any(|&(a, b)| meet(a, b, start, stop)))
+        })
+    {
+        s = spans_wait(s);
+    }
+    if let Some(c) = s.changes.iter_mut().find(|c| c.id == id) {
+        c.under_way = true;
+    }
+    Span(id, true)
+}
+
+/// A read's or a change's place in [`SPANS`] (its number, and whether a
+/// change), given up when dropped.
+struct Span(u64, bool);
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        let mut s = spans();
+        if self.1 {
+            s.changes.retain(|c| c.id != self.0);
+        } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
+            s.reads.swap_remove(i);
+        }
+        if s.waiting > 0 {
+            SPANS_LEFT.notify_all();
+        }
+    }
+}
+
+/// What the runtime holds while it changes what title memory shows
+/// ([`title_memory_remapping`]).
+pub struct Remapping {
+    /// Its place in [`SPANS`] while the change is under way.
+    #[allow(dead_code)]
+    span: Span,
+    /// Which change this is: its blocks in [`CHANGING_RANGES`], and what
+    /// [`came_back`] waits for ([`ACTIVE_REMAPS`]).
+    change: u64,
+    /// A change is held on the thread that unmaps beside it ([`CHANGING`])
+    /// and ends there: one that moved threads would leave the note of where
+    /// its blocks are behind. (Not the `Send` [`Span`] it is otherwise made
+    /// of.)
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
 
 thread_local! {
-    /// This thread holds [`Remapping`]; and put blocks in
-    /// [`Guards::changing`].
-    static CHANGING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// The change of mapping ([`Remapping`]) this thread holds, and whether
+    /// [`note_changing_range`] noted blocks for it.
+    static CHANGING: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Blocks `[first, last)` of the change this thread holds are being
+/// unmapped: a guard that finds one waits for the change
+/// ([`left_alone_now`]). Nothing outside a change ([`Remapping`]) has any.
+fn note_changing_range(first: usize, last: usize) {
+    let Some((change, _)) = CHANGING.with(|changing| changing.get()) else {
+        return;
+    };
+    CHANGING.with(|changing| changing.set(Some((change, true))));
+    add_changing_range(change, first, last);
+}
+
+impl Drop for Remapping {
+    fn drop(&mut self) {
+        // The change is done: what is there now may be guarded, and only this
+        // change's blocks are its own to give up ([`remove_changing_ranges`]).
+        let noted = CHANGING.with(|changing| match changing.get() {
+            Some((change, noted)) if change == self.change => {
+                changing.set(None);
+                noted
+            }
+            // (A guard moved off its thread: give its blocks up too.)
+            _ => true,
+        });
+        if noted {
+            remove_changing_ranges(self.change);
+        }
+        // Last, so that one that sees no change under way sees the end of
+        // every change that was: the number of changes moves on and only then
+        // the count falls ([`change_done`]).
+        CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ACTIVE_REMAPS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Changes of what title memory shows under way now. More than one may be, of
+/// ranges that do not meet (a page copier's threads): what matters to
+/// [`came_back`] is that this is not 0, not its parity.
+static ACTIVE_REMAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How often the runtime began or ended a change of what title memory shows:
+/// [`changes`], for [`again_after_change`]. `u64` with `fetch_add`, so a
+/// value comes again only after 2^64 changes (no fault is that old).
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Changes of the mapping of title memory under way now: a page away with
+/// this above 0 may be away only for the moment of one.
+pub(crate) fn active_remaps() -> usize {
+    ACTIVE_REMAPS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether a change of the mapping of title memory is under way now
+/// ([`active_remaps`]).
+pub(crate) fn remapping_now() -> bool {
+    active_remaps() != 0
 }
 
 /// For [`again_after_change`]: to be asked before what may fail.
@@ -6126,8 +6480,8 @@ pub(crate) fn changes() -> u64 {
 
 /// `f` failed to read or write title memory, at some time since [`changes`]
 /// said `since`. If the runtime changed a mapping in that time, the pages
-/// may have been away for that moment only ([`MAPPING`]): again, when the
-/// change is done. Whether `f` did it.
+/// may have been away for that moment only ([`active_remaps`]): again, when
+/// the change is done. Whether `f` did it.
 pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> bool {
     let mut since = since;
     for _ in 0..4 {
@@ -6143,16 +6497,15 @@ pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> boo
     false
 }
 
-/// Returns when the change of a mapping that is under way, if one is, is
-/// over (or has been going on for 2 ms): pages it took away for its moment
-/// are back. Another may have begun.
+/// Returns when the changes of a mapping that are under way, if any, are
+/// over (or have been going on for 2 ms): pages they took away for their
+/// moment are back. Others may have begun.
 pub(crate) fn change_over() {
-    let now = changes();
-    if now.is_multiple_of(2) {
+    if !remapping_now() {
         return;
     }
     let started = std::time::Instant::now();
-    while changes() == now && started.elapsed().as_millis() < 2 {
+    while remapping_now() && started.elapsed().as_millis() < 2 {
         for _ in 0..50 {
             std::hint::spin_loop();
         }
@@ -6160,12 +6513,19 @@ pub(crate) fn change_over() {
 }
 
 /// [`changes`], when no change is under way (or one has been for a second).
+///
+/// The number is looked at again after the count, so that a change that began
+/// between the two is not missed: its count comes before its number, and the
+/// number comes before its count falls ([`Remapping`]).
 fn change_done() -> u64 {
     let mut tries = 0;
     let mut started = None;
     loop {
         let now = changes();
-        if now.is_multiple_of(2) {
+        // The number looked at again after the count, so that a change that
+        // began between the two is not missed: its count comes before its
+        // number, and the number comes before its count falls ([`Remapping`]).
+        if !remapping_now() && changes() == now {
             return now;
         }
         tries += 1;
@@ -6174,7 +6534,7 @@ fn change_done() -> u64 {
             continue;
         }
         if started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() >= 1 {
-            return now;
+            return changes();
         }
         // SAFETY: gives the processor to another thread.
         unsafe { windows_sys::Win32::System::Threading::Sleep(u32::from(tries > 200)) };
@@ -6189,11 +6549,17 @@ static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// can be made now: if a change of mapping is under way, after it.
 ///
 /// The console changes one page's mapping and no other's. Here the rest of
-/// a view is unmapped and mapped again ([`MAPPING`]), and a title thread that
+/// a view is unmapped and mapped again ([`Spans`]), and a title thread that
 /// uses a page of it just then, which the title never gave up, faulted
 /// ("reserved, never committed", or read-only for the moment between our
 /// forgetting a guarded block and its unmapping). It waits here instead.
 /// Memory that is not there with no change under way is not waited for.
+///
+/// Several changes of disjoint ranges may be under way at once ([`Remapping`],
+/// a page copier's threads): the count says one is ([`active_remaps`]), and
+/// [`change_done`] waits for them all before the access is tried again.
+/// (Their parity said even for two, and a title thread was not recovered from
+/// a fault of a page one of them had away.)
 fn came_back(at: usize, write: bool) -> bool {
     let there = || {
         if !write {
@@ -6243,7 +6609,36 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// memory: until what it returns is dropped, no read of title memory in
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
+///
+/// Holds all of title memory: for tests and a caller that truly touches all
+/// of it. A change whose bytes are known takes
+/// [`title_memory_remapping_of`] or [`title_memory_remapping_of_ranges`].
 pub fn title_memory_remapping() -> Remapping {
+    remapping(&[(0, usize::MAX)])
+}
+
+/// [`title_memory_remapping`] of a change of the mapping of `[at, at + len)`
+/// only: reads of other bytes go on, and it waits only for reads of these.
+/// `len` 0 changes nothing.
+///
+/// `at..at + len` must be all the bytes whose mapping the change touches:
+/// `unmap` takes a view away whole and maps again the parts of it outside
+/// the range, so a caller gives the views reaching out of it too
+/// (`victory_hle`'s xmem `reach`).
+pub fn title_memory_remapping_of(at: usize, len: usize) -> Remapping {
+    remapping(&[(at, at.saturating_add(len))])
+}
+
+/// [`title_memory_remapping`] of a change of the mapping of many ranges at
+/// once: one view of the runtime's table may map or unmap pages far apart
+/// (a copy of a batch), and all of them change before any read of any may
+/// begin.
+pub fn title_memory_remapping_of_ranges(ranges: &[(usize, usize)]) -> Remapping {
+    remapping(ranges)
+}
+
+/// [`title_memory_remapping`], holding `ranges` by the bytes they touch.
+fn remapping(ranges: &[(usize, usize)]) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -6254,14 +6649,20 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
-    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    CHANGING.set((true, false));
-    Remapping(changing)
+    // Acquire the per-range change span first so a blocked remapper never
+    // publishes ACTIVE_REMAPS while waiting for an active reader on the same
+    // range (which would deadlock if that reader hits change_done).
+    let span = begin_change(ranges);
+    // The count comes first and the number after it, and at the end the number
+    // first and the count after it: [`change_done`] relies on that.
+    ACTIVE_REMAPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let change = CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst).wrapping_add(1);
+    CHANGING.set(Some((change, false)));
+    Remapping { span, change, _thread: std::marker::PhantomData }
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] Span);
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
@@ -6271,18 +6672,41 @@ pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    reading(0, usize::MAX)
+}
+
+/// [`title_memory_reading`] for `[at, at + len)` only: reads of other bytes
+/// go on, and the runtime changes no mapping of these
+/// ([`title_memory_remapping_of`]). A caller gives the bytes it reads and no
+/// others.
+pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
+    reading(at, at.saturating_add(len))
+}
+
+/// [`title_memory_reading`], holding `[at, end)` by the bytes it touches.
+fn reading(at: usize, end: usize) -> Reading {
+    Reading(begin_read(at, end))
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
-/// way to read and would rather not wait.
+/// way to read and would rather not wait. (Whole-space: for tests only; the
+/// runtime's callers give the bytes they read.)
+#[cfg(test)]
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
+    reading_now(0, usize::MAX)
+}
+
+/// [`title_memory_reading_of`] if it can be had at once: `None` while the
+/// runtime changes a mapping of those bytes (or waits to).
+pub fn title_memory_reading_now_of(at: usize, len: usize) -> Option<Reading> {
+    reading_now(at, at.saturating_add(len))
+}
+
+/// [`title_memory_reading_now`], holding `[at, end)` by the bytes it
+/// touches.
+fn reading_now(at: usize, end: usize) -> Option<Reading> {
+    begin_read_now(at, end).map(Reading)
 }
 
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
@@ -6318,11 +6742,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     note_our_write(at, len);
     crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     crate::texback::remapped(at, len);
+    // (Host ray-tracing structures there go, `VICTORY_HW_RT=1` only.)
+    #[cfg(windows)]
+    crate::hwrt::title_memory_freed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     forget_views(first, last);
-    if CHANGING.get().0 && len != 0 {
-        CHANGING.set((true, true));
-        add_changing_range(first, last);
+    if len != 0 {
+        note_changing_range(first, last);
     }
     if port_guard() {
         let g = title_memory_changed_shared(at, len);
@@ -6357,6 +6783,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     forget_watch_reservations(at, len);
+    // (As at an unmapping; a free of a whole allocation, no length, is left
+    // to the BLAS budget.)
+    #[cfg(windows)]
+    crate::hwrt::title_memory_freed(at, len);
     if len != 0 {
         note_our_write(at, len);
         crate::recomp_mem::invalidate_synced(at as u64, len as u64);

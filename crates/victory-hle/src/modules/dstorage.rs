@@ -660,10 +660,11 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
@@ -719,6 +720,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             wake = if wake_one() { "one per read" } else { "all" },
             "dstorage: workers (VICTORY_DSTORAGE_WORKERS, _PRIORITY, _ORDER, _WAKE)"
         );
+        victory_gpu::overlay::feed::set_file_reads(file_reads);
     });
     Some(scheduler)
 }
@@ -1135,7 +1137,9 @@ fn work(scheduler: &'static Scheduler) {
             FRAMEHARBOR_DECODE_NS.set(0);
         }
         let result = execute(&job.request);
-        let processing = profile.then(|| started.elapsed());
+        let elapsed = started.elapsed();
+        BUSY_NS.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        let processing = profile.then_some(elapsed);
         let read_ns = READ_NS.get();
         reading.end();
         walls_request(&job.request, &result, started);
@@ -1504,14 +1508,16 @@ impl Lane {
 
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// destination, and a memory source needs no read buffer (as on the
+/// console); zlib before BCPack holds the inflated source beside the input.
+///
+/// Ported from gamingwithhomie/larp #276 (GPL-3.0-or-later).
 fn staging_bytes(request: &Request) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
-    }
+    let file = request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(buffered && file) * u64::from(request.source_size)
+        + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1554,7 +1560,8 @@ struct Request {
     source: *const c_void,
     offset: u64,
     source_size: u32,
-    /// Compressed size between two decompression stages; unused here.
+    /// Size between two decompression stages: what zlib inflates into for
+    /// BCPack.
     intermediate_size: u32,
     /// Matched by cancellation; the title leaves it 0.
     tag: u64,
@@ -2120,6 +2127,13 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+#[cfg(test)]
+fn load_bcpack_tables() -> Result<Tables, String> {
+    let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
+    let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
+    Tables::parse(&bytes).map_err(|e| e.to_string())
+}
+
 /// Tests decode streams made against tables of their own, from this folder.
 #[cfg(test)]
 static BCPACK_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
@@ -2127,13 +2141,6 @@ static BCPACK_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 #[cfg(test)]
 fn use_bcpack_tables(dir: std::path::PathBuf) {
     let _ = BCPACK_DIR.set(dir);
-}
-
-#[cfg(test)]
-fn load_bcpack_tables() -> Result<Tables, String> {
-    let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
-    let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
-    Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
 /// A compressed request's source as at 11:55 (the streaming path with the
@@ -2208,6 +2215,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => {
                 done += n;
+                READ_BYTES.fetch_add(n as u64, Ordering::Relaxed);
                 continue;
             }
             Err(error) => error,
@@ -2240,6 +2248,30 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 
 /// File reads, for the debug summary's mean read time.
 static READS: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes read from files since the start, for the overlay.
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds workers spent running requests since the start, for the
+/// overlay.
+static BUSY_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Requests queued at the overlay's last look into the scheduler.
+static SHOWN_QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// What the overlay shows of the workers: time spent running requests,
+/// requests queued, and bytes read from files. The queued count stays as it
+/// was while the scheduler is busy, so the frame that asks never waits.
+fn file_reads() -> victory_gpu::overlay::feed::FileReads {
+    if let Some(lanes) = SCHEDULER.get().and_then(Option::as_ref).and_then(|s| s.lanes.try_lock().ok()) {
+        SHOWN_QUEUED.store(lanes.lanes.values().map(|l| l.reads.len()).sum(), Ordering::Relaxed);
+    }
+    victory_gpu::overlay::feed::FileReads {
+        busy_ns: BUSY_NS.load(Ordering::Relaxed),
+        queued: SHOWN_QUEUED.load(Ordering::Relaxed),
+        bytes: READ_BYTES.load(Ordering::Relaxed),
+    }
+}
 
 thread_local! {
     /// Nanoseconds this worker's request has spent reading its file so far.

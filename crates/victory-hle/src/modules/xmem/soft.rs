@@ -602,7 +602,11 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
     let mut physical = super::physical();
     waited(0, began);
     let began = std::time::Instant::now();
-    let changing = victory_gpu::title_memory_remapping();
+    // The pages of the call and the views reaching out of each (`reach`),
+    // whose mapping changes: no read in place of them may meet it, and reads
+    // of other bytes go on.
+    let ranges: Vec<(usize, usize)> = wanted.iter().map(|&(at, _)| super::reach(&physical, at, PAGE)).collect();
+    let changing = victory_gpu::title_memory_remapping_of_ranges(&ranges);
     waited(1, began);
     let (unmap, map) = apply_aside(&mut physical, slices);
     drop(changing);
@@ -930,7 +934,11 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
     count(2, 1);
     let _costed = super::Costed::begin(None);
     let mut physical = super::physical();
-    let changing = victory_gpu::title_memory_remapping();
+    // The pages the copies change, and the views reaching out of each
+    // (`reach`): no read in place of them may meet the change, and reads of
+    // other bytes go on.
+    let ranges: Vec<(usize, usize)> = pages.iter().map(|&(to, _)| super::reach(&physical, to, PAGE)).collect();
+    let changing = victory_gpu::title_memory_remapping_of_ranges(&ranges);
     let mut ok = true;
     // Each page's source as the copies before it in the call left it.
     let mut now: std::collections::HashMap<usize, Option<Slice>> = std::collections::HashMap::new();
@@ -982,7 +990,11 @@ pub(super) fn title_maps(wanted: &[(usize, usize)]) -> bool {
     }
     let _costed = super::Costed::begin(Some(wanted.len()));
     let mut physical = super::physical();
-    let changing = victory_gpu::title_memory_remapping();
+    // The pages of the call and the views reaching out of each (`reach`):
+    // no read in place of them may meet the change, and reads of other bytes
+    // go on.
+    let ranges: Vec<(usize, usize)> = wanted.iter().map(|&(at, _)| super::reach(&physical, at, PAGE)).collect();
+    let changing = victory_gpu::title_memory_remapping_of_ranges(&ranges);
     apply(&mut physical, slices);
     drop(changing);
     drop(physical);
@@ -1286,7 +1298,12 @@ pub(super) fn freed(base: usize, len: usize) {
         return;
     }
     let mut physical = super::physical();
-    let _changing = victory_gpu::title_memory_remapping();
+    // The bytes handed back to ordinary mapping: no read in place of these
+    // may meet the change, and reads of other bytes go on. Align to PAGE
+    // because `take()` unmaps full 64 KiB page entries covering `[base, base+len)`.
+    let first = base - base % PAGE;
+    let end = base.saturating_add(len).next_multiple_of(PAGE);
+    let _changing = victory_gpu::title_memory_remapping_of(first, end.saturating_sub(first));
     take(&mut physical, base, len);
 }
 
@@ -1978,8 +1995,11 @@ enum RunOp {
 }
 
 thread_local! {
-    static RUN_SCRATCH: std::cell::RefCell<(Vec<std::sync::Arc<super::Section>>, Vec<RunOp>)> =
-        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static RUN_SCRATCH: std::cell::RefCell<(
+        Vec<std::sync::Arc<super::Section>>,
+        Vec<RunOp>,
+        Vec<(usize, usize)>,
+    )> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 fn read_write_run_with(
@@ -1989,9 +2009,11 @@ fn read_write_run_with(
     write: bool,
     sections: &mut Vec<std::sync::Arc<super::Section>>,
     ops: &mut Vec<RunOp>,
+    read_keys: &mut Vec<(usize, usize)>,
 ) -> usize {
     sections.clear();
     ops.clear();
+    read_keys.clear();
     let end = match title.checked_add(len) {
         Some(e) => e,
         None => return 0,
@@ -2002,10 +2024,10 @@ fn read_write_run_with(
     for _attempt in 0..3 {
         sections.clear();
         ops.clear();
+        read_keys.clear();
         let mut zero_pages = 0u64;
         let mut handled = 0usize;
         let mut coming_hit = false;
-        let mut read_keys: Vec<(usize, usize)> = Vec::new();
         let coming_seq = COMING_SLICES_SEQ.load(Ordering::Acquire);
         let epoch;
 
@@ -2165,11 +2187,11 @@ fn read_write_run(title: usize, host: *mut u8, len: usize, write: bool) -> usize
     }
     RUN_SCRATCH.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
-            let (sections, ops) = &mut *guard;
-            read_write_run_with(title, host, len, write, sections, ops)
+            let (sections, ops, read_keys) = &mut *guard;
+            read_write_run_with(title, host, len, write, sections, ops, read_keys)
         } else {
-            let (mut sections, mut ops) = (Vec::new(), Vec::new());
-            read_write_run_with(title, host, len, write, &mut sections, &mut ops)
+            let (mut sections, mut ops, mut read_keys) = (Vec::new(), Vec::new(), Vec::new());
+            read_write_run_with(title, host, len, write, &mut sections, &mut ops, &mut read_keys)
         }
     })
 }

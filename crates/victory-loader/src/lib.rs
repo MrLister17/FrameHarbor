@@ -22,6 +22,8 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod callhook;
+#[cfg(windows)]
 pub mod camera_hook;
 #[cfg(windows)]
 pub mod console_insn;
@@ -45,6 +47,7 @@ pub mod pad_effects;
 pub mod prepare;
 pub mod postfx;
 pub(crate) mod publish;
+pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
 pub mod rt_preset;
@@ -54,6 +57,8 @@ pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
 pub mod telemetry;
+#[cfg(windows)]
+pub mod tint_lookup;
 pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
@@ -102,7 +107,7 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
-pub use threads::{disable_thread_calls, set_before_thread_shutdown};
+pub use threads::{disable_thread_calls, set_before_dll_teardown, set_before_thread_shutdown};
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]

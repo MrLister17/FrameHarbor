@@ -3,7 +3,7 @@
 An educational [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) fork investigating
 streaming stalls and memory use on Windows PCs with 16 GB of RAM. The experimental
 changes are opt-in; no gameplay performance improvement has been verified. Turn on
-**Settings → Engine & Memory → FrameHarbor Low Memory** to try the lower-spec profile.
+**Settings → Upscaling & Quality → FrameHarbor Low Memory** to try the lower-spec profile.
 [What changed and how to build it](docs/frameharbor.md).
 
 **FrameHarbor target PC:** Windows 11 · Ryzen 5 5500X3D · Radeon RX 9070 GRE
@@ -41,6 +41,7 @@ NVIDIA GPU is detected.
 - [Quick start](#quick-start)
 - [The launcher](#the-launcher)
 - [Script options](#script-options)
+- [Native `mods\` loader](#native-mods-loader)
 - [PlayStation controllers](#playstation-controllers)
 - [The in-game overlay](#the-in-game-overlay)
 - [Upscaling and frame generation (AMD FSR & NVIDIA DLSS)](#upscaling-and-frame-generation-amd-fsr--nvidia-dlss)
@@ -85,7 +86,7 @@ NVIDIA GPU is detected.
     to Series S** mode).
   - **NVIDIA (Work in Progress):** RTX 20+ (12 GB+ recommended; DLSS Super Resolution /
     DLAA requires RTX 20+, DLSS Frame Generation requires RTX 40+ for 2x or RTX 50+ for
-    3x/4x Multi Frame Gen with Windows Hardware-Accelerated GPU Scheduling enabled).
+    3x–6x Multi Frame Gen with Windows Hardware-Accelerated GPU Scheduling enabled).
 - **System RAM:** 32 GB minimum (**64 GB recommended**; recent memory cuts reduced
   working set by ~10 GiB and private commit by ~7.5 GiB).
 - **Windows Pagefile:** **32 GB+ recommended** to avoid commit-limit stutter spikes and
@@ -128,6 +129,10 @@ NVIDIA GPU is detected.
    and double-click it (no sidecar DLLs needed — AMD FidelityFX 2.4.0 and NVIDIA
    Streamline 2.14.1 are compressed inside the binary).
    - **Windows 10:** Accept the automatic Agility SDK 1.621.0 prompt if shown.
+   - **Another `D3D12\D3D12Core.dll` already there:** if it is an Agility SDK runtime of another
+     version (1.6xx/1.7xx), that version is used as it is instead of failing (the log names the
+     version asked for); `VICTORY_AGILITY=0` runs on Windows' own D3D12 runtime instead, for
+     bisecting device-removal (`0x887A0005`) problems that might be the Agility SDK runtime's.
    - **Pagefile < 32 GB:** Click the Home pagefile banner if you want the launcher to
      configure a 32 GB+ pagefile for you.
 4. **Warm the cache:** Click **WARM FIRST** on the **Play** hub (or **Translate Shaders**
@@ -149,6 +154,17 @@ Use `-Build release` to run the release build from `play.ps1`. Always run from a
 non-administrator window so your GPU driver keeps its shader cache in the standard
 location. Re-translate only when the shader translator version changes; re-warm after a
 new build or GPU driver update.
+
+Each play **warms before it plays**, the script-side half of the launcher's WARM FIRST: runs
+with `-Fast`/`-Cbv` keep a pipeline book (`VICTORY_PIPELINE_BOOK=1`) of what the title created
+and drew with, and if those host pipelines are not in the driver's cache for the settings you
+gave, `play.ps1` runs `victory warm --used` with them before starting the title, so the title
+does not compile them while you play (`victory warm --check` answers whether the settings are
+warm, on one machine-readable line; no book means no extra work at all). A new switch (e.g.
+`-More @{VICTORY_SHADER_OPT='447'}`), build or driver warms once and later plays skip it; with
+no book yet (no `-Fast`/`-Cbv` run before) nothing is asked. `-NoAutoWarm` plays without it,
+`-Warm`/`-WarmAll`/`-Shaders` never recurse into it, and `VICTORY_BENCH` runs leave warming to
+the benchmark.
 
 **Tip:** Close GPU/RAM-heavy apps (many browser tabs, Discord hardware acceleration,
 screen recorders) before playing, and ensure no previous `victory.exe` instance is still
@@ -182,7 +198,7 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
     Output Summary** (`Output`, `Hor+ Patch`, `Render Target`, `Shader Cache`).
   - **Upscaling & Quality:** Upscaler tier (`Off`, `Native AA`, `Quality`, `Balanced`,
     `Performance`, `Ultra Performance`), engine (`FSR 4`, `FSR 3.1`, and `NVIDIA DLSS` on
-    NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x/3x/4x` on NVIDIA), ray
+    NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x–6x` on NVIDIA), ray
     tracing, and PC High quality preset — synced live with the in-game `F1` drawer.
   - **Engine & Memory:** Fast / Safe / Defaults presets, worker thread scaling, expandable
     advanced toggles (fast renderer, streaming limits, software page table, extra GPU
@@ -220,16 +236,17 @@ in the `F1` menu).
 | `-Fsr3 <preset>` | Force AMD FSR 3.1 explicitly (same presets; works in both Series X and Series S) |
 | `-FrameGen` | Enable AMD FSR frame generation alongside `-Fsr4K` / `-Fsr3` |
 | `-Dlss <preset>` | NVIDIA DLSS Super Resolution / DLAA (`native`, `quality`, `balanced`, `performance`, `ultra-performance`) |
-| `-DlssFrameGen` (`-DlssFgMult 2\|3\|4`) | NVIDIA DLSS Frame Generation + Reflex (2x RTX 40+, 3x/4x MFG RTX 50+) |
+| `-DlssFrameGen` (`-DlssFgMult 2\|3\|4\|5\|6`) | NVIDIA DLSS Frame Generation + Reflex (2x RTX 40+, 3x–6x MFG RTX 50+; clamped to the card's reported maximum) |
 | `-DualSense` / `-DualShock` | Enable PS5 DualSense triggers, light bar & USB haptics (`-DualSense`) or DualShock 4 light bar (`-DualShock`) |
 | `-Console series-x\|series-s` | Console model reported to the title (Series S caps output at 1920×1080 and supports PC FSR/FG) |
-| `-Borderless` | Borderless fullscreen window |
+| `-Borderless` | Borderless fullscreen window at launch (`F12` toggles it at runtime) |
 | `-SkipIntro` | Skip only the 4K startup intro movie (keeps in-game cutscenes, TVs, and menus) |
 | `-RayTracing` | Enable the title's ray-traced lighting, reflections, and GI |
 | `-NoSoftPages` | Fallback to the legacy non-soft-page-table streaming path |
 | `-NoFast`, `-NoStream`, `-NoGpuOpt`, `-NoPcQuality` | Disable individual optimization or quality presets |
 | `-Nvidia`, `-NoNvidia` | Force NVIDIA Wave32 compatibility overrides on/off |
 | `-Shaders`, `-Warm`, `-WarmAll` | Pre-translate shaders or warm pipelines instead of playing |
+| `-NoAutoWarm` | Play without warming the pipeline book first (see above) |
 | `-Victory <path>` | Run a specific `victory.exe` binary with the same settings (A/B comparisons) |
 | `-StreamLog` | Log every streaming request |
 | `-More @{ NAME = 'value' }` | Pass extra `VICTORY_*` overrides cleanly (inherited env vars are cleared) |
@@ -242,16 +259,92 @@ Useful `-More` overrides:
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
 | `VICTORY_THIN_SPLIT = '1'` | Opt-in parallel splitting of large command lists across translating threads (~40–50% faster thin translation) |
+| `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
+| `VICTORY_COPY_FILTER = '1'` | Opt-in: skip writing whole 256-byte blocks of a title-to-PC copy whose contents match what was last copied there; `'check'` also reads every skipped block back and verifies it (diagnostic) |
 | `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disable multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |
+| `VICTORY_AUDIO_MMCSS = '0'` | Leave the XMA decoder, Opus decoder and DSP threads out of Windows' "Pro Audio" multimedia class (`avrt.dll`); on by default, so a CPU whose cores are all busy does not delay them into a stutter |
 | `VICTORY_LOW_WINDOW_MB = '0'` | Disable the `< 4 GiB` reserved placeholder stretch for the 32-bit graphics heap |
 | `VICTORY_TILE_HEAP_MB = '3977'` | Series X streaming heap size in MiB (1,024-6,236; the title asks for 6,236, Series S for 3,977) - less pinned RAM on 16 GB hosts |
 | `VICTORY_HID_PADS = '0'` / `VICTORY_HID_GENERIC = '1'` | Disable raw HID pad polling / opt in to non-Sony generic HID gamepads |
 | `VICTORY_OCCLUSION_FAR = '0'` / `VICTORY_SNAPSHOT_UAV_TABLES = '0'` | A/B toggles for the CPU occlusion far-depth stand-in and record-time UAV table snapshots |
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
+| `VICTORY_QUEUE_MARKS = '0'` / `VICTORY_QUEUE_BATCH = '0'` | Take the texture queue's lock every time, as before (on: its marks say which slots it holds without the lock), or tell it what the upload pass found slot by slot rather than in a batch (`VICTORY_QUEUE_BATCH_MAX`, 64, sets a batch) |
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
-| `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
+| `VICTORY_AIM_VIGNETTE = '0'` / `VICTORY_DARK_EDGES = '0'` | Leave out the title's darker vignette when aiming or moving fast, and the dark screen-edge gradient (restart the game after changing either) |
+| `VICTORY_TINT_LOOP_FIX = '0'` | Disable the tint-lookup fix for the house-repairs freeze (on by default for the retail title build) |
+| `VICTORY_KEEP_GAME_TAA = '1'` | Keep the title's own TAA when DLSS/FSR is active. Off by default: while an upscaler answers, the title's TAA is forced to 0 (no TAA, no jitter; the upscaler filters temporally), unless a `taa` level is set in the Graphics tab or by `VICTORY_TITLE_QUALITY` |
+| `VICTORY_HEAP_FIRST_LANE = '0'` | Turn off the AMD workaround that reads a heap index as one value for the wave (on by default on AMD; RDNA 2 loses the device without it) |
+| `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`); the keys are in `%LOCALAPPDATA%\revictory\bindings.txt` and the F1 menu's **Keyboard & Mouse** page rebinds them |
+| `VICTORY_MOUSE_RAW = '0'` | Force the cursor-based mouse look for `VICTORY_KBM_GTA` (Raw Input is the default and removes pointer acceleration; a failed or silent sink falls back to the cursor automatically) |
+| `VICTORY_MOUSE_CAMERA = 'direct'` | Native 1:1 mouse camera (`'native'` / `'1'` too): the mouse turns the look camera directly, no stick, dead zone or smoothing; requires `VICTORY_KBM_GTA = '1'`, and the weapon wheel, pause menu and map keep the mouse on the stick |
+| `VICTORY_MOUSE_CAMERA_SENS = '0.0015'` | Radians per mouse count for `VICTORY_MOUSE_CAMERA` (default `0.0015`, clamped to `0.00005`–`0.05`) |
+| `VICTORY_KEYBOARD_DRIVING = '1'` | At the wheel of a car, boat or bike (not an aircraft): W / S gas / brake, Shift / Ctrl lean, and the mouse's left / right buttons the shoulders; on foot and in aircraft nothing changes |
+| `VICTORY_VEHICLE_AUTO_CENTER = '0'` | Hold the follow camera where the player left it while in a vehicle instead of auto-centering behind it (`'false'` / `'off'` too); `'auto'` holds it for 1.5 s after mouse motion and then lets the title center again (the GTA V PC feel); unset or `'1'` keeps the title's auto-center |
+| `VICTORY_IME_DETACH = '0'` | Keep the Windows IME attached to the game window; unset, the IME is detached so CJK input methods cannot steal input from the title |
+| `VICTORY_DARK_TITLE = '0'` | Leave the game window's title bar as Windows makes it; unset (or `'1'`), the window asks DWM for the dark title bar, and a Windows that rejects the attribute keeps its own title bar (said once in the log) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
+| `VICTORY_EXIT_GAME = '0'` | Leave the pause menu's **Exit** item to the title (a console reloads the last save); unset, **Exit Game** quits to the desktop instead |
+| `VICTORY_OWNED = '9PN4LLBR8RCH'` | Add-ons you own on your console account (comma-separated store ids) get a valid licence: only the ids listed are granted, and every id the game asks about is logged once (`9PN4LLBR8RCH` is the Ultimate Edition Upgrade) |
+| `VICTORY_HDR10 = '1'` | Opt-in **HDR10 output** on a Windows HDR display: a 10-bit `R10G10B10A2` swap chain with the PQ / BT.2020 color space, and the title told the display's HDR luminance so it renders HDR. Only when Windows HDR is on; on an SDR display (or with it unset, the default) presentation is SDR and unchanged. `'auto'` is accepted and means the same display check. `VICTORY_HDR_PAPER_WHITE` (80–500 nits, default 150) is where the SDR interface's white sits on the HDR output; `VICTORY_HDR_MAX_NITS` overrides the display's peak |
+| `VICTORY_EXPOSURE = '0.5'` | Live brightness offset of the finished picture in EV (-2.0 to +2.0; `'0'`/`'off'` = no change). Also the Post-Processing **Exposure (EV)** slider in the F1 menu, remembered across runs. Works on SDR and HDR10 output |
+| `VICTORY_HOST_FLOAT = '1'` | NVIDIA only, off by default: write the console's float max/min, legacy product and med3 as the card's own forms (as AMD hosts already get), with `16` making the legacy product's zero sign exact. `1` = every form; any other number (decimal or `0x` hex) selects bits: `1` max/min, `2` legacy product, `4` med3, `16` exact legacy zero sign (with `2`); never the host's Frc. Changes every translation, so the shader cache is rebuilt. From longroad's `LONGROAD_HOST_FLOAT` |
+| `VICTORY_ACHIEVEMENTS = '0'` / `VICTORY_ACHIEVEMENT_SOUND = '0'` | Turn off the achievements kept on this PC (card, chime, tab) / keep them but silent (`VICTORY_ACHIEVEMENTS_DIR` moves the file) |
+
+---
+
+## Native `mods\` loader
+
+The loader is **off unless a session opts in with `VICTORY_MODS=1`**. Then ReVIctory
+loads `.dll` and `.asi` mods at start from `mods\` beside the title's executable, then
+from `%LOCALAPPDATA%\revictory\mods`; a file of the same name in both is loaded once,
+from the game folder:
+
+```powershell
+$env:VICTORY_MODS = '1'
+```
+
+Those files are arbitrary code: whatever is in them runs in the game's process, with the
+game's privileges, which is why nothing loads without that switch. Each mod is opened
+with `LoadLibraryExW` and
+`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`, so its own
+dependencies resolve beside it (and in the default system folders), and nowhere else.
+Each loaded mod is named in the log and on the console; a mod that fails to load is
+named with its Windows error, and the game starts without it.
+
+`VICTORY_NO_MODS=1` turns every loader path off, and it wins over all of them: the
+`mods\` scan, `VICTORY_LOAD_DLLS`, and the `victory_on_title_mapped` call below. Set
+both when a session must run without mods even though the folders and the environment
+would otherwise load some:
+
+```powershell
+$env:VICTORY_MODS = '1'
+$env:VICTORY_LOAD_DLLS = 'C:\mods\shvi_core.dll'
+$env:VICTORY_NO_MODS = '1'   # this session loads neither
+```
+
+The launcher's **Launch Overrides** field (`VICTORY_MODS=1`, `VICTORY_NO_MODS=1`) and
+`play.ps1`'s `-More @{ VICTORY_MODS = '1' }` pass the switches through too.
+
+Once the title is mapped and before its code runs, every loaded mod - and every DLL
+named by full path in `VICTORY_LOAD_DLLS` (`;`-separated; upstream's `LARP_LOAD_DLLS` is
+read too) - that exports `victory_on_title_mapped` is called with
+`{ struct_size = 32, version = 1, image_base, image_size, exe_path }` (VIctory host ABI,
+version 1). That is how [ScriptHook VI](https://github.com/modpapi/scripthook-vi)'s
+`shvi_core.dll` finds the game; a mod that does not export it is simply left alone.
+`VICTORY_LOAD_DLLS` names its paths itself, so it loads a DLL even without
+`VICTORY_MODS=1`; `VICTORY_NO_MODS=1` still wins.
+
+```powershell
+$env:VICTORY_LOAD_DLLS = 'C:\mods\shvi_core.dll'
+```
+
+**Borderless at runtime:** `F12` switches the game's window to borderless fullscreen over
+the primary screen (the same style and screen a `-Borderless` launch uses), and back to the
+style and position it had before; the title never sees the key. `F11` is the diagnostics
+build's single-frame recorder, so it is not the default. `VICTORY_BORDERLESS_KEY` rebinds
+the toggle (`f11`, `alt+enter`, `ctrl+f9`, `space`, ...; `off` disables it); `-Borderless`
+still sets the window borderless from the start.
 
 ---
 
@@ -299,10 +392,50 @@ Hooks byte-check the title before patching and stay off if a build does not matc
 | **Game Settings** | Upscaling (**Native AA** → **Ultra Performance**) & frame generation, **Vignette** and **Depth of Field** toggles, and the title's own quality knobs (Apply / Force apply / Revert / Restore all) |
 | **Lighting** | No-RT indirect light stand-in, crease shading, and indoor reflections (`F6`/`F7` adjust light, `F8` toggles crease shading, `F9` resets) |
 | **Runtime** | Live frame cap (30 / 40 / 60 / Uncapped), texture, pipeline, and overlay switches, plus active `VICTORY_*` variables |
+| **Keyboard & Mouse** | Every action of the PC keyboard and mouse layer with its keys; click an action, press a key or mouse button, and it is saved and used at once |
 | **Tools** | In-game **Save Account Picker**, log counters / VRAM breakdown dump, pipeline library save, and `VICTORY_RECORD` frame capture trigger |
 | **Cheats** | Opt-in story-mode tools (enable under *Runtime → Overlay & Interface* or `VICTORY_CHEATS=1`), byte-checked before calling |
 
 Settings persist in `%LOCALAPPDATA%\revictory\overlay.txt`.
+
+**Achievements are kept on this PC.** When the title reports one reached — its
+`achievements.xboxlive.com` update, whose token this layer answers offline — ReVIctory stores
+it in `%LOCALAPPDATA%\revictory\achievements.txt`, shows a card with a chime at that moment,
+and lists it under the F1 menu's **Achievements** tab. Nothing goes to any service and no
+achievement list ships with ReVIctory: the names, points and descriptions come from your own
+`achievements-list.txt` beside that file when you put one there (`<id>\t<points>\t<flags>\t<name>\t<about>` per line;
+the `sixmoon` layer's seven-field file is read too). `VICTORY_ACHIEVEMENTS=0` turns it off,
+and `VICTORY_ACHIEVEMENT_SOUND=0` keeps it silent.
+
+### Keyboard & mouse bindings
+
+With `VICTORY_KBM_GTA=1` the keyboard and mouse drive the stand-in gamepad through
+`%LOCALAPPDATA%\revictory\bindings.txt` (written with the built-in GTA V keys on the first
+run; `#` starts a comment):
+
+```ini
+# one action per line: `action = key, key`; the first key is the one prompts show
+forward = W
+sprint = Shift, Enter
+jump = Space, X
+enter_vehicle = F
+camera = V
+shoot = Mouse1
+```
+
+The actions are the game's own: `forward`, `back`, `left`, `right`, `look_up`, `look_down`,
+`look_left`, `look_right`, `camera` (first and third person), `look_behind`, `sprint`,
+`jump`, `crouch`, `enter_vehicle`, `interact`, `reload`, `cover`, `weapon_wheel`, `phone`,
+`character_wheel`, `throw`, `pause`, `aim` and `shoot`. Keys are `A`-`Z`, `0`-`9`,
+`Mouse1`-`Mouse5`, `Backspace`, `Tab`, `Enter`, `Shift`, `Ctrl`, `Alt`, `CapsLock`, `Esc`, `Space`,
+the arrows, or a Windows virtual-key code such as `0x70`. A missing file is the built-in
+table, an action a file leaves out keeps its built-in key, and a line that does not read is
+logged once and skipped without stopping the run.
+
+The **F1 → Keyboard & Mouse** page lists every action; click it, press the key or mouse
+button, and the file is written and the new key used at once (also for keyboard driving).
+The title's key-cap prompts (`VICTORY_PROMPTS=keyboard`) show the file's first key for each
+action from the next start.
 
 ---
 
@@ -324,7 +457,7 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 # Force AMD FSR 3.1 explicitly (also works with -Console series-s at 1080p)
 .\scripts\play.ps1 -Exe <exe> -Log -Fsr3 quality -FrameGen
 
-# NVIDIA DLSS / DLAA + DLSS Frame Generation (2x / 3x / 4x)
+# NVIDIA DLSS / DLAA + DLSS Frame Generation (2x / 3x / 4x / 5x / 6x)
 .\scripts\play.ps1 -Exe <exe> -Log -Dlss quality -DlssFrameGen -DlssFgMult 2
 ```
 
@@ -332,9 +465,22 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   and the minimap out of interpolation. In **Series S** mode, the UI sits on a separate
   overlay plane, so both FidelityFX and DLSS frame generation use the base display plane
   directly as the HUD-less source.
-- **Live changes (`F1`):** Frame generation on/off, FSR 3.1 ↔ 4, and frame cap apply
+- **DLSS Frame Generation multiplier (`-DlssFgMult 2`..`6`,
+  `VICTORY_DLSS_FG_MULT`):** 2x needs an RTX 40 or later; 3x–6x Multi Frame Gen needs
+  an RTX 50. The runtime clamps the request to what the card reports it can do
+  (`dlssg_max_gen + 1`), so on an RTX 40 a 3x–6x choice still runs at 2x. Raises the
+  **shown** frame rate, not the title's own, and costs GPU time and VRAM.
+- **Live changes (`F1`):** Frame generation on/off, the DLSS multiplier (2x–6x, while
+  the run started with DLSS frame generation), FSR 3.1 ↔ 4, and frame cap apply
   immediately; changing upscaler profile (`native`..`ultra-performance` or `off`) takes
   effect on the next launch.
+- **Clean exit (`VICTORY_DLSS_TEARDOWN`, on by default):** before the process ends its
+  other threads (Streamline's and its NGX plugins' workers are still alive then) and
+  before the process's own DLLs are detached, DLSS Frame Generation is turned off, the
+  swap chain and frame generation are let go, submitted GPU work is waited for, and
+  Streamline's `slShutdown` runs — so its NGX plugins release their feature handles while
+  their instance managers are still alive, instead of failing at the process's very end.
+  A removed D3D12 device skips the teardown; `=0` switches it off.
 - **Pacing tip:** For smooth frame-gen pacing, cap the base frame rate at half your
   monitor's refresh rate (e.g. `VICTORY_FRAME_INTERVAL_MS = '16.667'` on 120 Hz).
 
@@ -359,6 +505,29 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   mapped windows 5% below the residency sweep line so live bindless textures aren't
   evicted, repacks half-empty blocks, and uses neutral stand-ins (never stale textures or
   zeroed occlusion images) while a surface loads.
+- **Opt-in small-card policy (`VICTORY_SMALL_CARD`):** for a card with little memory,
+  `=auto` (dedicated VRAM ≤ 8 GiB) or `=1` runs it "as one": host copies of the title's
+  textures are held to a third of the budget, 1 GiB of windows of title memory may live
+  in the card's memory, texture pool blocks are 16 MiB, and the title's buffer copies
+  take their place on the card before textures (`VICTORY_CARD_BUFFERS_FIRST=0` keeps the
+  old ordering). Off unless asked for: cards above 8 GiB and runs without the switch keep
+  the policy above. Ported from VIctory-8GB; measured on the author's 8 GB card, not yet
+  A/B-measured here.
+- **Shared-memory pressure (`VICTORY_SEGMENT_TIGHT`, off by default):** strictly
+  opt-in. Set it to a percent of the adapter's shared (NON_LOCAL) aperture budget
+  (`1`–`100`; `92` is the threshold it was designed around) to react when a card's
+  own memory is oversubscribed and it spills into the PC's memory: while the
+  system's use of that aperture is above the percent (it must fall below
+  `percent − 10` to recover, sampled at most every 100 ms), submissions sent ahead
+  trim the idle lists and preludes and settle the flights in the air — at most once
+  per 250 ms and never twice for one submission, so the pipeline is not drained on
+  every submit — so they do not hold command allocators the title's own allocations
+  need. A crossing either way is logged once. Unset or `0` disables it with no
+  sampling at all. On an 8 GB card whose own memory is oversubscribed, the fork
+  community safe preset sets `VICTORY_SEGMENT_TIGHT=85` so the reaction starts
+  earlier. This is still a candidate, not a verified win: it has not been soaked on
+  a card that spills to `NON_LOCAL`, and real frame-time data on such a card is
+  still the gate before it ships on by default.
 - **Recent RAM cuts:** Reduced process working set by ~10 GiB and private commit by
   ~7.5 GiB via tighter backing pools, write-watched big-block allocation, and optional
   read-only page eviction.
@@ -370,6 +539,12 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 - **`-RayTracing`** enables the title's own ray-traced lighting, reflections, and global
   illumination by rebuilding and traversing console acceleration structures in D3D12
   (currently ~15 fps on RX 9070 XT; ongoing optimization).
+- **Hardware ray tracing (`-RayTracing -More @{ VICTORY_HW_RT = '1' }`, off by default):**
+  the title's BVH traversal loops are lifted into DXR 1.1 ray queries and its acceleration
+  structures are rebuilt as D3D12 ones, so the card's ray tracing units walk them instead
+  of the software walk. Needs a DXR 1.1 GPU; a loop the lifter does not recognise keeps
+  the software walk. Ported from MJ26gaming/victory-rdna4-linux-rt-MJ26 (itself from
+  VIctory-NVIDIA), with fixes from VIctory-SandBar.
 - **No-RT stand-in (default, `VICTORY_AMBIENT` / `VICTORY_REFLECT_STANDIN`):** Overhauled
   with stencil-based interior masking (`place_ext` / `gather_ext` / `bound_alpha_ext`),
   GBuffer normal-aware shading, fixed `ProbeRayMiss` lookup, and night light pop-in fixes
@@ -383,6 +558,7 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 | What | Where |
 |---|---|
 | Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
+| Bug-report bundle (`victory zip-logs`) | `%LOCALAPPDATA%\revictory\logs\victory-logs-<stamp>.zip`: the three newest play logs and the launcher log, overlay/launcher settings, `victory.toml`, the title's crash log and a system summary, with the Windows user name and user paths replaced by `<user>` (crash dumps are listed, not bundled; `--out <folder>` picks the folder; nothing is uploaded) |
 | Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
@@ -393,7 +569,17 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 2. Try `-NoSoftPages`.
 3. Delete `%LOCALAPPDATA%\revictory\overlay.txt` to clear saved menu overrides.
 4. Clearing the shader cache is **not** needed — caches are versioned by translator &
-   settings hash automatically.
+   settings hash automatically. The host pipeline library is checked against the same
+   translator key: one written by another build starts empty (that run precompiles), and
+   `VICTORY_LIBRARY_KEEP_OLD=1` loads it anyway if you would rather avoid the recompile.
+
+**Game-file check:** `victory verify` (add `--dir <dump>` to check a folder without
+configuring it, `--verbose` for every detail) audits the dump without changing anything:
+the 14 top-level files, a complete `pack\`, links that resolve (a folder link that loops
+back is skipped with a warning), truncated (0-byte) archives, every `.rpf`'s RPF9 header (the startup archive `appdata0.rpf` called out by
+name, since a resumed download can leave a right-sized file with zeroed blocks), and the
+dump's own `dump-manifest.log` for information. It prints one line per check and fails
+when the game cannot boot.
 
 **Diagnostics (`diag` build):**
 - **Glitch markers:** `-Log -More @{ VICTORY_PANEL_LOG = '1'; VICTORY_LOG = 'warn,victory_gpu::perf=info' }`
@@ -402,6 +588,10 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   trigger via `F1 → Tools` (or `New-Item D:\victory-captures\go`), then trace any pixel
   offline with `victory replay <folder> --pixel x,y`.
 - **Single-frame recordings:** Press `F11` to start/stop (`%LOCALAPPDATA%\revictory\captures`).
+- **F10 issue capture:** Launch with `-More @{ VICTORY_MARK_FRAME_DIR = 'D:\issue-frames' }`
+  (a folder outside the repository), then press `F10` while an issue is visible: the log
+  timestamps it, and the next presented frame is saved there before the HUD is drawn as
+  `marked-frame-<n>.png`.
 - **Stack profiles:** `-More @{ VICTORY_PROFILE = '<from s>,<to s>,<ms>,<file>' }` (keep
   the matching `victory.pdb`).
 

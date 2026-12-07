@@ -179,12 +179,6 @@ pub(crate) static REFLECT_LEVEL: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN
 /// on by default at 1; `0` or `off`: off; shares limit/floor/sky-lit test with
 /// opaque).
 pub(crate) static REFLECT_GLASS: LiveF32 = LiveF32::new("VICTORY_REFLECT_GLASS", glass_reflect_at_start);
-/// Live diagnostic overlay for glass reflections (`VICTORY_GLASS_DEBUG`, 0=off,
-/// 1=solid magenta after TemporalResolveAlpha, 2=t58 mask green/red, 3=solid
-/// cyan after UpscaleAlpha).
-pub(crate) static GLASS_DEBUG: LiveF32 = LiveF32::new("VICTORY_GLASS_DEBUG", || {
-    env_f32("VICTORY_GLASS_DEBUG").filter(|v| (0.0..=3.0).contains(v)).unwrap_or(0.0)
-});
 /// The water reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_WATER`,
 /// on by default at 1; `0` or `off`: off; shares limit/floor/sky-lit test with
 /// opaque).
@@ -608,8 +602,35 @@ fn hide_cursor_changed() {
 /// in the menu.
 pub(crate) static FRAMEGEN: LiveBool = LiveBool::new("VICTORY_FSR_FRAMEGEN", crate::framegen::asked);
 
+/// FSR frame generation's interpolation on FFX's async compute queue
+/// (`allowAsyncWorkloads`) instead of in line with the drawing queue:
+/// on by default, `VICTORY_FSR_FRAMEGEN_ASYNC=0` keeps it in line. Measured
+/// in line (4K, RX 6800): the card stood idle about 2.6 ms once a frame
+/// waiting for the interpolation, and that gap left when generation was
+/// switched off. On an RX 9070 XT with the FSR 4 generator, flipped every
+/// 5 s in one session: 0.5-1 ms a frame faster standing still, stable. Live:
+/// the configuration is given at every present. Not saved.
+pub(crate) static FRAMEGEN_ASYNC: LiveBool =
+    LiveBool::new("VICTORY_FSR_FRAMEGEN_ASYNC", || std::env::var_os("VICTORY_FSR_FRAMEGEN_ASYNC").is_none_or(|v| v != "0"));
+
 fn framegen_changed() {
     crate::overlay::save("fsr_framegen", if FRAMEGEN.get() { "1" } else { "0" });
+}
+
+/// NVIDIA DLSS Frame Generation multiplier (`VICTORY_DLSS_FG_MULT`: 2, 3, 4, 5
+/// or 6; default 2) as the run started with it, changed live in the menu. The
+/// driver-reported maximum is applied by [`crate::dlss::clamp_fg_multiplier`]
+/// where generation is set up (2x on RTX 40, up to 6x Multi Frame Gen on RTX 50).
+#[cfg(windows)]
+pub(crate) static DLSS_FG_MULT: LiveF32 =
+    LiveF32::new("VICTORY_DLSS_FG_MULT", || crate::dlss::fg_multiplier_at_start() as f32);
+#[cfg(not(windows))]
+pub(crate) static DLSS_FG_MULT: LiveF32 = LiveF32::new("VICTORY_DLSS_FG_MULT", || 2.0);
+
+/// Snaps the menu's slider to a whole multiplier: it is continuous, while
+/// Streamline takes `1..=5` frames to generate.
+fn fg_multiplier_changed() {
+    DLSS_FG_MULT.store(DLSS_FG_MULT.get().round().clamp(2.0, 6.0));
 }
 
 /// The menu's Cheats tab (`VICTORY_CHEATS` if set; else what the menu saved
@@ -822,6 +843,39 @@ fn dof_changed() {
     crate::overlay::feed::notify_postfx(VIGNETTE.get(), on);
 }
 
+/// Live exposure offset in EV (`VICTORY_EXPOSURE` if set; else what the menu
+/// saved last; 0.0 = off). Read where the picture is presented
+/// ([`crate::compose`]), so it takes effect on the next frame, in SDR and in
+/// HDR10.
+// Ported from gamingwithhomie/larp `dfb445b` (`crates/larp-gpu/src/planes.rs`)
+// (GPL-3.0-or-later).
+pub(crate) static EXPOSURE: LiveF32 = LiveF32::new("VICTORY_EXPOSURE", exposure_at_start);
+
+/// A `VICTORY_EXPOSURE` value: a number of EV clamped to `-2.0..=2.0`, or
+/// `off` for 0.0. Anything else is not a value. Pure, for the test.
+fn parse_exposure(text: &str) -> Option<f32> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("off") {
+        return Some(0.0);
+    }
+    text.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|ev| ev.clamp(-2.0, 2.0))
+}
+
+fn exposure_at_start() -> f32 {
+    std::env::var("VICTORY_EXPOSURE")
+        .ok()
+        .and_then(|v| parse_exposure(&v))
+        .or_else(|| crate::overlay::saved("exposure").and_then(|v| parse_exposure(&v)))
+        .unwrap_or(0.0)
+}
+
+fn exposure_changed() {
+    crate::overlay::save("exposure", &format!("{:.2}", EXPOSURE.get()));
+}
+
 /// What kind of value an entry has.
 pub(crate) enum Kind {
     Bool(&'static LiveBool),
@@ -956,13 +1010,6 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Glass reflections",
             description: "Bounds reflections in glass indoors (windows, windscreens, bottles) using the same estimate and sky-lit test as opaque reflections. 0 keeps the title's.",
             kind: number(&REFLECT_GLASS, 0.0, 3.0, 2, "×"),
-            apply: None,
-        },
-        Entry {
-            group: "Lighting",
-            label: "Glass stripe debug",
-            description: "Diagnostic overlay for glass stripes (0=off, 1=solid magenta after TemporalResolveAlpha, 2=t58 prepass mask green/red, 3=solid cyan after UpscaleAlpha). Works with RT on or off.",
-            kind: number(&GLASS_DEBUG, 0.0, 3.0, 0, ""),
             apply: None,
         },
         Entry {
@@ -1197,6 +1244,20 @@ pub(crate) fn entries() -> &'static [Entry] {
             apply: Some(framegen_changed),
         },
         Entry {
+            group: "Frame generation",
+            label: "Frame generation on async compute",
+            description: "Experimental (AMD FSR): the generated frame is made on FFX's async compute queue beside the next frame's drawing, instead of the drawing queue waiting for it (about 2.6 ms a frame at 4K on an RX 6800). Switches at the next present. Watch generated frames for glitches.",
+            kind: Kind::Bool(&FRAMEGEN_ASYNC),
+            apply: None,
+        },
+        Entry {
+            group: "Frame generation",
+            label: "DLSS multiplier",
+            description: "NVIDIA DLSS Frame Generation frames per game frame: 2x needs an RTX 40 or later; 3x to 6x (Multi Frame Gen) need an RTX 50. Applies live while the run started with DLSS frame generation, capped at what the card reports. Set the launcher choice for the next start.",
+            kind: number(&DLSS_FG_MULT, 2.0, 6.0, 0, "×"),
+            apply: Some(fg_multiplier_changed),
+        },
+        Entry {
             group: "Post-processing",
             label: "Vignette",
             description: "Darkens screen corners and edges via the game's PostFX vignette layers (TimeCycle and effect vignettes). Switches live on the next frame and is remembered for future runs.",
@@ -1209,6 +1270,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "Blurs out-of-focus foreground and background areas in gameplay and cutscenes via the game's DoF pass. Turning off skips the DoF passes cleanly on the next frame and is remembered for future runs.",
             kind: Kind::Bool(&DOF),
             apply: Some(dof_changed),
+        },
+        Entry {
+            group: "Post-processing",
+            label: "Exposure (EV)",
+            description: "Live brightness offset of the finished picture, -2.0 to +2.0 EV (0 = off). Applied on the next frame, to SDR and to HDR10 output alike, and remembered for future runs.",
+            kind: number(&EXPOSURE, -2.0, 2.0, 2, "EV"),
+            apply: Some(exposure_changed),
         },
     ];
     ENTRIES
@@ -1253,5 +1321,18 @@ mod tests {
             assert!(e.name().starts_with("VICTORY_"), "{}", e.name());
             assert!(!e.description.is_empty());
         }
+    }
+
+    #[test]
+    fn exposure_parsing() {
+        assert_eq!(parse_exposure("0.5"), Some(0.5));
+        assert_eq!(parse_exposure("-2"), Some(-2.0));
+        assert_eq!(parse_exposure("+1.5"), Some(1.5));
+        assert_eq!(parse_exposure("-9"), Some(-2.0));
+        assert_eq!(parse_exposure("9"), Some(2.0));
+        assert_eq!(parse_exposure("off"), Some(0.0));
+        assert_eq!(parse_exposure("OFF"), Some(0.0));
+        assert_eq!(parse_exposure("nan"), None);
+        assert_eq!(parse_exposure("bright"), None);
     }
 }

@@ -2456,8 +2456,9 @@ mod tests {
         pulse.press(120_000);
         pulse.clear();
         assert!(!pulse.active_at(120_001));
-        assert_eq!(fallback_for(&[key(0x0D)], false).buttons, A);
-        assert_eq!(fallback_for(&[key(0x0D)], true).buttons, A);
+        let enter = [key(fallback_key(PadControl::A))];
+        assert_eq!(stand_in(&enter).buttons, A);
+        assert_eq!(fallback_for(&enter, &Bindings::built_in()).buttons, A);
     }
 
     #[test]

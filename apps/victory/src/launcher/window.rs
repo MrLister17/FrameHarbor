@@ -43,7 +43,7 @@ use super::choices::{
 use super::overrides::{self, OverrideSpec};
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
-use super::shader_pack::{self, InstallStats as ShaderPackStats};
+use super::shader_pack::{self, InstallStats as ShaderPackStats, ReleaseInfo as ShaderPackRelease};
 use super::{
     BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep,
     kept, load_save_profiles, probe_cache, selected_gpu, start, wide,
@@ -65,11 +65,15 @@ static CACHE_CLEAR_RESULT: Mutex<Option<CacheClearReport>> = Mutex::new(None);
 const UPDATE_DONE: u32 = WM_APP + 5;
 static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
 static UPDATE_RESULT: Mutex<Option<Result<(String, String), String>>> = Mutex::new(None);
-/// Startup check for first-launch optimized shader pack offer.
+/// Startup check for first-launch optimized shader pack offer / update check.
 const SHADER_PACK_CHECK: u32 = WM_APP + 6;
 /// Background optimized shader pack download & extraction finished.
 const SHADER_PACK_DONE: u32 = WM_APP + 7;
 static SHADER_PACK_RESULT: Mutex<Option<Result<ShaderPackStats, String>>> = Mutex::new(None);
+/// Background GitHub release check found a newer optimized shader pack.
+const SHADER_PACK_UPDATE: u32 = WM_APP + 8;
+static SHADER_PACK_CHECKING: AtomicBool = AtomicBool::new(false);
+static SHADER_PACK_UPDATE_RESULT: Mutex<Option<ShaderPackRelease>> = Mutex::new(None);
 
 const RELEASES_PREFIX: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/";
 const RELEASES_FALLBACK: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/latest";
@@ -257,6 +261,7 @@ enum What {
     FramegenVersion,
     RayTracing,
     PcQuality,
+    PerformanceMode,
     // Settings -> Gameplay & Startup
     Browse,
     SkipIntro,
@@ -331,7 +336,7 @@ const fn disp_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'s
 }
 
 const fn upsc_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Upscaling), kind, label, help, at: [260, y, 856, 52] }
+    Widget { what, scope: Scope::Settings(SettingsSub::Upscaling), kind, label, help, at: [260, y, 856, 48] }
 }
 
 const fn game_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
@@ -370,7 +375,7 @@ const WIDGETS: &[Widget] = &[
     button(What::DockPlay, Scope::Dock, "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm previously used pipelines."),
     // --- Settings left navigation rail (5 clean single-column categories, no numbers) ---
     Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, and console target.", at: [0, 86, 226, 40] },
-    Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, and PC High preset.", at: [0, 126, 226, 40] },
+    Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, PC High, and Performance mode.", at: [0, 126, 226, 40] },
     Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Gameplay & Startup", help: "Game executable, intro skip, button prompts, phone web apps, auto-warm, logs, and updates.", at: [0, 166, 226, 40] },
     Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Cache", help: "Renderer presets, worker threads, in-place memory, pagefile health, and shader/pipeline caches.", at: [0, 206, 226, 40] },
     Widget { what: What::SubOverrides, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Launch Overrides", help: "Search, add, edit, and remove custom VICTORY_* environment overrides.", at: [0, 246, 226, 40] },
@@ -382,13 +387,14 @@ const WIDGETS: &[Widget] = &[
     disp_row(What::Console, Kind::Dropdown, "Console target", 338, "The console the game believes it runs on (picks internal resolution and memory profile)."),
     button(What::FrameHarbor1080pPreview, Scope::Settings(SettingsSub::Display), "1080P PERFORMANCE PREVIEW", [748, 428, 352, 28], "Applies Series S, 720p to 1080p FSR Quality and a 30 FPS cap. Disables frame generation for measurement and saves without launching."),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
-    upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 104, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
-    upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 158, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
-    upsc_row(What::Framegen, Kind::Switch, "Frame generation", 212, "Generated frames between real frames (NVIDIA DLSS FG + Reflex, or AMD FSR FG). Requires a PC upscaler."),
-    upsc_row(What::FramegenVersion, Kind::Dropdown, "Generated by", 266, "NVIDIA DLSS Frame Generation (2x on RTX 40+, 3x-6x Multi Frame Gen on RTX 50+ with Reflex), or AMD FSR 4 / FSR 3.1."),
-    upsc_row(What::RayTracing, Kind::Switch, "Ray-traced lighting", 320, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
-    upsc_row(What::PcQuality, Kind::Switch, "PC High quality preset", 374, "Applies tuned PC High quality levels (shadows, volumetrics, water, decals), small-object cull 1.35, and LOD scale 0.85 for higher native FPS."),
-    Widget { what: What::FrameHarborLowMemory, scope: Scope::Settings(SettingsSub::Upscaling), kind: Kind::Switch, label: "FrameHarbor Low Memory", help: "Limits speculative texture staging and retained scratch buffers. May trade slower texture sharpness for fewer stalls.", at: [260, 426, 856, 30] },
+    upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 102, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
+    upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 152, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
+    upsc_row(What::Framegen, Kind::Switch, "Frame generation", 202, "Generated frames between real frames (NVIDIA DLSS FG + Reflex, or AMD FSR FG). Requires a PC upscaler."),
+    upsc_row(What::FramegenVersion, Kind::Dropdown, "Generated by", 252, "NVIDIA DLSS Frame Generation (2x on RTX 40+, 3x-6x Multi Frame Gen on RTX 50+ with Reflex), or AMD FSR 4 / FSR 3.1."),
+    upsc_row(What::RayTracing, Kind::Switch, "Ray-traced lighting", 302, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
+    upsc_row(What::PcQuality, Kind::Switch, "PC High quality preset", 352, "Applies tuned PC High quality levels (shadows, volumetrics, water, decals), small-object cull 1.35, and LOD scale 0.85 for higher native FPS."),
+    upsc_row(What::PerformanceMode, Kind::Switch, "Performance mode", 402, "Tweaked graphics settings for better FPS with minimal quality loss (auto-applies the Low preset on startup; individual settings stay editable in the F1 menu)."),
+    Widget { what: What::FrameHarborLowMemory, scope: Scope::Settings(SettingsSub::Upscaling), kind: Kind::Switch, label: "FrameHarbor Low Memory", help: "Limits speculative texture staging and retained scratch buffers. May trade slower texture sharpness for fewer stalls.", at: [260, 452, 856, 30] },
     // --- Settings -> Gameplay & Startup (Unified single-column rows) ---
     button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [998, 130, 118, 32], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
     game_row(What::Kbm, Kind::Switch, "Keyboard & mouse controls", 174, "Enables full PC keyboard & mouse support: GTA V PC bindings (F2 or ` locks mouse look), unaccelerated Raw Input, direct 1:1 mouse camera, W/S keyboard driving, and free vehicle camera (auto hold)."),
@@ -567,6 +573,10 @@ impl OverrideModal {
 struct ShaderPackModal {
     /// Number of valid `.dxil` files already installed (0 = first-time install).
     installed_count: usize,
+    /// Display tag of the currently installed shader pack (e.g. `"v1"`), if installed.
+    installed_tag: Option<String>,
+    /// Newer release found on GitHub Releases when prompting an automatic update.
+    available_update: Option<ShaderPackRelease>,
     /// `true` when triggered automatically on first launch (persists
     /// `shader_pack_prompted = true` on dismiss or confirm).
     first_launch: bool,
@@ -917,6 +927,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Borderless => &mut c.borderless,
         What::RayTracing => &mut c.ray_tracing,
         What::PcQuality => &mut c.pc_quality,
+        What::PerformanceMode => &mut c.performance_mode,
         What::Fast => &mut c.fast,
         What::Stream => &mut c.stream,
         What::Soft => &mut c.soft,
@@ -1694,6 +1705,7 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::FramegenVersion => "Selects DLSS Frame Generation (2x-6x + Reflex) or AMD FSR Frame Gen.",
         What::RayTracing => "Enables the title's ray-traced indirect illumination (~30% heavier GPU load).",
         What::PcQuality => "Tuned PC High quality tiers, small-object cull 1.35, and 0.85 LOD scale.",
+        What::PerformanceMode => "Tweaked graphics settings for better FPS with minimal quality loss.",
         What::SkipIntro => "Skips the 4K startup splash movie while leaving all in-game cutscenes untouched.",
         What::Kbm => "Full PC KB+M: direct 1:1 raw mouse camera, W/S driving & free vehicle camera (F2/` locks mouse).",
         What::Prompts => "In-game HUD button glyphs (Auto dynamic mid-game swap, Xbox, PlayStation, or Keyboard).",
@@ -2159,26 +2171,50 @@ fn draw_shader_pack_modal(c: &Canvas, modal: &ShaderPackModal) {
     // Body copy
     let pad_x = SP_MODAL_X + 22;
     let text_w = SP_MODAL_W - 44;
-    let headline = if modal.installed_count == 0 {
-        "Download the optimized shader pack for better performance?".to_owned()
+    let (headline, detail, footnote) = if let Some(rel) = &modal.available_update {
+        let size_note = if rel.size_bytes > 0 {
+            format!(" ({:.0} MB)", rel.size_bytes as f64 / (1024.0 * 1024.0))
+        } else {
+            String::new()
+        };
+        let cur_note = match &modal.installed_tag {
+            Some(cur) => format!("installed: {cur}, {} shaders", fmt_num(modal.installed_count)),
+            None => format!("{} shaders installed", fmt_num(modal.installed_count)),
+        };
+        (
+            format!("Shader pack update available ({})", rel.display_tag()),
+            format!(
+                "A newer optimized DXIL shader pack ({}{size_note}) is available on GitHub ({cur_note}). Update your shader pack now?",
+                rel.display_tag(),
+            ),
+            "You can also update anytime in Settings \u{2192} Engine & Cache.".to_owned(),
+        )
+    } else if modal.installed_count == 0 {
+        (
+            "Download the optimized shader pack for better performance?".to_owned(),
+            "Downloads pre-optimized DXIL shaders (~77 MB) from GitHub into shader-replace\\ beside victory.exe to boost GPU frame rates across gameplay.".to_owned(),
+            if modal.first_launch {
+                "You can download or update this pack anytime in Settings \u{2192} Engine & Cache.".to_owned()
+            } else {
+                format!("Install folder: {}", shader_pack::target_dir().display())
+            },
+        )
     } else {
-        format!(
-            "Optimized shader pack installed ({} shaders).",
-            fmt_num(modal.installed_count)
+        let ver_note = match &modal.installed_tag {
+            Some(cur) => format!("{cur}, "),
+            None => String::new(),
+        };
+        (
+            format!(
+                "Optimized shader pack installed ({ver_note}{} shaders).",
+                fmt_num(modal.installed_count)
+            ),
+            "Download the latest shader-replace.zip from GitHub Releases to update or repair your installed optimized shaders?".to_owned(),
+            format!("Install folder: {}", shader_pack::target_dir().display()),
         )
     };
-    let detail = if modal.installed_count == 0 {
-        "Downloads pre-optimized DXIL shaders (~77 MB) from GitHub into shader-replace\\ beside victory.exe to boost GPU frame rates across gameplay."
-    } else {
-        "Download the latest shader-replace.zip (~77 MB) from GitHub to update or repair your installed optimized shaders?"
-    };
-    let footnote = if modal.first_launch {
-        "You can download or update this pack anytime in Settings \u{2192} Engine & Cache.".to_owned()
-    } else {
-        format!("Install folder: {}", shader_pack::target_dir().display())
-    };
     c.text(&headline, [pad_x, SP_MODAL_Y + 58, text_w, 24], 14, 700, INK, LINE);
-    c.text(detail, [pad_x, SP_MODAL_Y + 90, text_w, 60], 12, 400, SUBTEXT, DT_WORDBREAK | DT_NOPREFIX);
+    c.text(&detail, [pad_x, SP_MODAL_Y + 90, text_w, 60], 12, 400, SUBTEXT, DT_WORDBREAK | DT_NOPREFIX);
     c.text(&footnote, [pad_x, SP_MODAL_Y + 156, text_w, 34], 11, 400, DIM, DT_WORDBREAK | DT_NOPREFIX);
 
     c.line_argb(
@@ -2194,7 +2230,11 @@ fn draw_shader_pack_modal(c: &Canvas, modal: &ShaderPackModal) {
     let cancel_bg = if modal.hot_cancel { PANEL_HOVER_ARGB } else { SIDEBAR_BG_ARGB };
     let cancel_border = if modal.hot_cancel { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB };
     c.slate_panel(SP_CANCEL_RECT, cancel_bg, cancel_border);
-    let cancel_label = if modal.first_launch { "NOT NOW" } else { "CANCEL" };
+    let cancel_label = if modal.first_launch || modal.available_update.is_some() {
+        "NOT NOW"
+    } else {
+        "CANCEL"
+    };
     c.text(cancel_label, SP_CANCEL_RECT, 11, 700, if modal.hot_cancel { INK } else { SUBTEXT }, LINE | DT_CENTER);
 
     // Primary button ("DOWNLOAD & INSTALL" / "UPDATE PACK")
@@ -2409,10 +2449,10 @@ fn draw_settings(c: &Canvas, s: &State) {
         }
         SettingsSub::Upscaling => {
             c.text("UPSCALING & QUALITY", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
-            c.text("NVIDIA DLSS / AMD FSR, frame generation, ray tracing & PC High", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text("NVIDIA DLSS / AMD FSR, frame generation, ray tracing & quality presets", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
-            let sync_box = [260, 456, 856, 86];
+            let sync_box = [260, 466, 856, 84];
             c.slate_panel(sync_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
             c.fill_rect_argb([sync_box[0], sync_box[1], 2, sync_box[3]], 0xff00_0000 | ACCENT);
             c.text("IN-GAME F1 OVERLAY SYNC", [sync_box[0] + 16, sync_box[1] + 14, 300, 16], 10, 700, ACCENT, LINE);
@@ -3013,14 +3053,21 @@ fn begin_override_edit(window: HWND, row_i: usize) {
     again(window);
 }
 
-fn open_shader_pack_modal(window: HWND, first_launch: bool) {
+fn open_shader_pack_modal(
+    window: HWND,
+    first_launch: bool,
+    available_update: Option<ShaderPackRelease>,
+) {
     commit_override_edit(window);
     let installed_count = shader_pack::installed_count();
+    let installed_tag = shader_pack::installed_version().map(|v| v.display_tag());
     with(|s| {
         s.open_dropdown = None;
         s.override_modal = None;
         s.shader_pack_modal = Some(ShaderPackModal {
             installed_count,
+            installed_tag,
+            available_update,
             first_launch,
             hot_close: false,
             hot_confirm: false,
@@ -3033,13 +3080,24 @@ fn open_shader_pack_modal(window: HWND, first_launch: bool) {
     again(window);
 }
 
-fn close_shader_pack_modal(window: HWND, mark_prompted: bool) {
+fn close_shader_pack_modal(window: HWND, mark_dismissed: bool) {
     let mut should_save = false;
     let closed = with(|s| {
         let was = s.shader_pack_modal.take();
-        if mark_prompted && !s.choices.shader_pack_prompted {
-            s.choices.shader_pack_prompted = true;
-            should_save = true;
+        if let Some(modal) = &was
+            && mark_dismissed
+        {
+            if !s.choices.shader_pack_prompted {
+                s.choices.shader_pack_prompted = true;
+                should_save = true;
+            }
+            if let Some(rel) = &modal.available_update {
+                let id = rel.version_id();
+                if s.choices.shader_pack_dismissed != id {
+                    s.choices.shader_pack_dismissed = id;
+                    should_save = true;
+                }
+            }
         }
         was.is_some()
     })
@@ -3056,20 +3114,68 @@ fn close_shader_pack_modal(window: HWND, mark_prompted: bool) {
 }
 
 fn start_shader_pack_install(window: HWND) {
+    let release = with(|s| {
+        s.shader_pack_modal
+            .as_mut()
+            .and_then(|m| m.available_update.take())
+    })
+    .flatten();
     close_shader_pack_modal(window, true);
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
     CANCELLED.store(false, Ordering::Release);
-    status(window, "Downloading optimized shader pack (~77 MB)...");
+    let label = match &release {
+        Some(r) => format!("Downloading optimized shader pack {}...", r.display_tag()),
+        None => "Downloading optimized shader pack...".to_owned(),
+    };
+    status(window, &label);
     again(window);
     let hwnd = window as usize;
     std::thread::spawn(move || {
-        let res = shader_pack::download_and_install(hwnd as HWND).map_err(|e| format!("{e:#}"));
+        let res = shader_pack::download_and_install(hwnd as HWND, release)
+            .map_err(|e| format!("{e:#}"));
         progress(hwnd as HWND, None);
         *SHADER_PACK_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
         // SAFETY: posts completion back to our launcher window.
         unsafe { PostMessageW(hwnd as HWND, SHADER_PACK_DONE, 0, 0) };
+    });
+}
+
+fn start_shader_pack_update_check(window: HWND) {
+    if SHADER_PACK_CHECKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(installed) = shader_pack::installed_version() else {
+        SHADER_PACK_CHECKING.store(false, Ordering::Release);
+        return;
+    };
+    let dismissed = with(|s| s.choices.shader_pack_dismissed.clone()).unwrap_or_default();
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let found = match shader_pack::fetch_latest_release() {
+            Result::Ok(latest) => {
+                if shader_pack::is_update_available(&installed, &latest)
+                    && latest.version_id() != dismissed
+                {
+                    Some(latest)
+                } else {
+                    None
+                }
+            }
+            Err(err) => {
+                tracing::debug!(%err, "shader_pack: background update check skipped");
+                None
+            }
+        };
+        SHADER_PACK_CHECKING.store(false, Ordering::Release);
+        if let Some(rel) = found {
+            *SHADER_PACK_UPDATE_RESULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(rel);
+            // SAFETY: notifies launcher window that a newer shader pack release is available.
+            unsafe { PostMessageW(hwnd as HWND, SHADER_PACK_UPDATE, 0, 0) };
+        }
     });
 }
 
@@ -4113,6 +4219,7 @@ fn act(window: HWND, what: What) {
                     save_profile: cur.save_profile,
                     prompts: cur.prompts,
                     shader_pack_prompted: cur.shader_pack_prompted,
+                    shader_pack_dismissed: cur.shader_pack_dismissed,
                     ..Choices::default_for(vendor)
                 },
             );
@@ -4122,7 +4229,8 @@ fn act(window: HWND, what: What) {
         What::Safe => {
             with(|s| {
                 let c = &mut s.choices;
-                (c.fast, c.stream, c.soft, c.gpu_opt, c.pc_quality, c.inplace) = (false, false, false, false, false, 0);
+                (c.fast, c.stream, c.soft, c.gpu_opt, c.pc_quality, c.performance_mode, c.inplace) =
+                    (false, false, false, false, false, false, 0);
                 c.frameharbor_low_memory = false;
                 s.status = "Applied Safe Mode preset.".to_owned();
             });
@@ -4190,7 +4298,7 @@ fn act(window: HWND, what: What) {
         What::WarmAll => vec![Job::WarmAll],
         What::ShaderPack => {
             if !BUSY.load(Ordering::Acquire) {
-                open_shader_pack_modal(window, false);
+                open_shader_pack_modal(window, false, None);
             }
             return;
         }
@@ -4790,11 +4898,34 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         SHADER_PACK_CHECK => {
-            let should_offer = !BUSY.load(Ordering::Acquire)
-                && with(|s| !s.choices.shader_pack_prompted && s.shader_pack_modal.is_none()).unwrap_or(false)
-                && !shader_pack::is_installed();
-            if should_offer {
-                open_shader_pack_modal(window, true);
+            if !BUSY.load(Ordering::Acquire) {
+                if shader_pack::is_installed() {
+                    start_shader_pack_update_check(window);
+                } else {
+                    let should_offer = with(|s| {
+                        !s.choices.shader_pack_prompted && s.shader_pack_modal.is_none()
+                    })
+                    .unwrap_or(false);
+                    if should_offer {
+                        open_shader_pack_modal(window, true, None);
+                    }
+                }
+            }
+            0
+        }
+        SHADER_PACK_UPDATE => {
+            if let Some(rel) = SHADER_PACK_UPDATE_RESULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let can_prompt = !BUSY.load(Ordering::Acquire)
+                    && with(|s| s.shader_pack_modal.is_none() && s.override_modal.is_none())
+                        .unwrap_or(false)
+                    && shader_pack::is_installed();
+                if can_prompt {
+                    open_shader_pack_modal(window, false, Some(rel));
+                }
             }
             0
         }
@@ -4803,10 +4934,27 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             if let Some(result) = SHADER_PACK_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 match result {
                     Result::Ok(stats) => {
+                        let cleared = with(|s| {
+                            if !s.choices.shader_pack_dismissed.is_empty() {
+                                s.choices.shader_pack_dismissed.clear();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                        if cleared {
+                            let _ = keep(&chosen(window));
+                        }
+                        let ver = if stats.tag.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", stats.tag)
+                        };
                         status(
                             window,
                             &format!(
-                                "Optimized shader pack installed ({} shaders, {:.1} MB). Click WARM FIRST to compile.",
+                                "Optimized shader pack{ver} installed ({} shaders, {:.1} MB). Click WARM FIRST to compile.",
                                 fmt_num(stats.written),
                                 stats.bytes as f64 / (1024.0 * 1024.0),
                             ),
@@ -5723,6 +5871,8 @@ mod tests {
                     override_modal: None,
                     shader_pack_modal: Some(ShaderPackModal {
                         installed_count: 0,
+                        installed_tag: None,
+                        available_update: None,
                         first_launch: true,
                         hot_close: false,
                         hot_confirm: true,

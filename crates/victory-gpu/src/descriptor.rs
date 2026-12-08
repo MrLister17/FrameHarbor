@@ -984,6 +984,22 @@ pub(crate) fn refresh_tlas_views(
     }
 }
 
+/// Points every view heap's tracked TLAS slots at their current host TLAS
+/// (live when hardware RT is enabled, or `empty_tlas` when paused live).
+#[cfg(windows)]
+pub(crate) fn refresh_all_tlas_views() {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.refresh_all_tlas();
+        }
+    }
+}
+
 /// For the frame recording: what the record at `handle` views, in short.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn view_text(handle: u64) -> String {
@@ -1881,13 +1897,120 @@ pub(crate) fn views_line() {
 /// currently retained in the shader-visible view heap's `kept` slots.
 #[cfg(windows)]
 pub(crate) fn kept_line() {
-    if let Some((title_slots, title_unique, dyn_slots, dyn_unique, dyn_cleared)) =
+    if let Some((title_slots, title_unique, dyn_slots, dyn_unique, dyn_cleared, title_cleared)) =
         with_view_heap(|h| h.kept_breakdown())
     {
         tracing::info!(
-            "descriptor_kept: title_slots={title_slots} (unique={title_unique}) dyn_slots={dyn_slots} (unique={dyn_unique}) dyn_cleared_total={dyn_cleared}"
+            "descriptor_kept: title_slots={title_slots} (unique={title_unique}) dyn_slots={dyn_slots} (unique={dyn_unique}) dyn_cleared_total={dyn_cleared} title_cleared_total={title_cleared}"
         );
     }
+}
+
+/// Pointer-free descriptor null template captured during [`forget_resource`]
+/// while the title `Resource` is still live, so [`HostHeap::unpin_forgotten_title_slots`]
+/// always writes a type-matched null descriptor (never overwriting a buffer,
+/// UAV, 3D, array, or cube slot with a mismatched 2D SRV).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NullDesc {
+    BufferSrv,
+    BufferUav,
+    TextureSrv(Option<[u32; 10]>),
+    TextureUav(Option<u32>),
+    Cbv,
+    Default2D,
+}
+
+#[cfg(windows)]
+impl NullDesc {
+    pub(crate) fn for_view(view: &View, is_buffer: bool) -> Self {
+        match view {
+            View::Unordered(_, _, desc) => {
+                if is_buffer || desc.is_some_and(|d| d[1] == 1) {
+                    Self::BufferUav
+                } else {
+                    Self::TextureUav(desc.map(|d| d[1]))
+                }
+            }
+            View::Shader(_, desc) => {
+                if is_buffer || desc.is_some_and(|d| d[1] == 1) {
+                    Self::BufferSrv
+                } else {
+                    Self::TextureSrv(*desc)
+                }
+            }
+            View::Constant(..) => Self::Cbv,
+            _ => Self::Default2D,
+        }
+    }
+}
+
+/// Queue of forgotten view keys `(ready_after_submission, Vec<(key, NullDesc)>)`
+/// waiting for all in-flight GPU submissions begun/queued at `Resource::drop`
+/// time to complete before [`unpin_forgotten_title_slots`] touches the live
+/// shader-visible GPU descriptor heap.
+#[cfg(windows)]
+static PENDING_FORGOTTEN: std::sync::Mutex<std::collections::VecDeque<(u64, Vec<(u64, NullDesc)>)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Lock-free gate paired with [`PENDING_FORGOTTEN`] (updated under its mutex).
+#[cfg(windows)]
+static PENDING_FORGOTTEN_NONEMPTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Sweeps title descriptor slots (`0..self.count`) across all shader-visible
+/// view heaps for resources released via [`forget_resource`] **after** every
+/// GPU submission in flight at release time has finished, writing a
+/// type-matched null descriptor ([`NullDesc`]) and retiring displaced strong
+/// `HostHeap::kept` COM references.
+///
+/// Prevents released render targets, depth buffers, depth twins, UAVs, and
+/// buffers (e.g. when applying graphics settings) from staying permanently
+/// pinned in VRAM by un-overwritten title descriptor slots without ever
+/// mutating a descriptor read by an in-flight GPU submission or a live slot.
+#[cfg(windows)]
+pub(crate) fn unpin_forgotten_title_slots() -> usize {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+
+    if !PENDING_FORGOTTEN_NONEMPTY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let finished = crate::host::submissions().1;
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    let mut ready: HashMap<u64, NullDesc> = HashMap::new();
+    {
+        let mut queue = PENDING_FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some((ready_after, _)) = queue.front() {
+            if *ready_after > finished {
+                break;
+            }
+            if let Some((_, batch)) = queue.pop_front() {
+                for (key, null_desc) in batch {
+                    ready.insert(key, null_desc);
+                }
+            }
+        }
+        if queue.is_empty() {
+            PENDING_FORGOTTEN_NONEMPTY.store(false, Ordering::Release);
+        }
+    }
+    if ready.is_empty() {
+        return 0;
+    }
+    let mut total = 0usize;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            total += host.unpin_forgotten_title_slots(&ready);
+        }
+    }
+    total
 }
 
 /// Sweeps currently-free dynamic descriptor slots across all shader-visible
@@ -2236,7 +2359,19 @@ fn record(handle: u64, view: View) {
 }
 
 /// The title released `resource`: the views naming it go stale.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn forget(resource: usize) {
+    forget_resource(resource, false);
+}
+
+/// The title released `resource` (`is_buffer` true for `D3D12_RESOURCE_DIMENSION_BUFFER`):
+/// invalidates all `VIEWS` entries naming it and queues their `(key, NullDesc)`
+/// pairs behind the current GPU submission fence so [`unpin_forgotten_title_slots`]
+/// can safely null stale title slots and release pinned VRAM once in-flight GPU
+/// work completes.
+pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
+    #[cfg(not(windows))]
+    let _ = is_buffer;
     #[cfg(windows)]
     WAITING
         .lock()
@@ -2248,6 +2383,8 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    #[cfg(windows)]
+    let mut forgotten: Vec<(u64, NullDesc)> = Vec::new();
     for i in entries {
         let slot = &views.list[i as usize];
         // Idle eviction may have freed it since, for another view.
@@ -2272,6 +2409,29 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
+        #[cfg(windows)]
+        forgotten.push((
+            u64::from(generation) << 32 | u64::from(i),
+            NullDesc::for_view(&view, is_buffer),
+        ));
+    }
+    drop(views);
+    #[cfg(windows)]
+    if !forgotten.is_empty() {
+        // Wait until every submission already started, queued, or currently
+        // being recorded on thin-list worker threads has finished on the GPU
+        // before mutating live shader-visible title slots.
+        const FORGOTTEN_GRACE_SUBMISSIONS: u64 = 64;
+        let ready_after = crate::host::submissions()
+            .0
+            .saturating_add(crate::queue::queued())
+            .saturating_add(FORGOTTEN_GRACE_SUBMISSIONS);
+        let mut queue = PENDING_FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= 16_384 {
+            queue.pop_front();
+        }
+        queue.push_back((ready_after, forgotten));
+        PENDING_FORGOTTEN_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2350,6 +2510,7 @@ const GENERATION_CHUNKS: usize = 4096;
 /// Entry `i`'s generation as last published, if it has a cell.
 /// Whether the record of `i` and `generation` still names a view: whether
 /// [`view_at`] finds one, without making it.
+#[inline]
 pub(crate) fn record_live(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
         0 => generation_of(i) == Some(generation),
@@ -2357,6 +2518,56 @@ pub(crate) fn record_live(i: u32, generation: u32) -> bool {
         // (Shapes are append-only and never taken out.)
         PLACED => shape_number(i, generation) < SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire),
         _ => false,
+    }
+}
+
+/// Zero-clone variant of [`view_at`]: borrows `&View` directly from this
+/// thread's [`KEPT`] cache on non-evictable hits instead of cloning the
+/// 128-byte [`View`] enum.
+pub(crate) fn view_at_with<R>(i: u32, generation: u32, f: impl FnOnce(&View) -> R) -> Option<R> {
+    match generation >> KIND_SHIFT {
+        0 => {
+            let key = u64::from(i) << 32 | u64::from(generation);
+            let mut f = Some(f);
+            let hit = KEPT
+                .try_with(|kept| {
+                    let kept = kept.try_borrow().ok()?;
+                    match &kept.0[kept_slot::<KEPT_VIEWS>(key)] {
+                        Some((k, view))
+                            if *k == key
+                                && !view.is_evictable()
+                                && generation_of(i) == Some(generation) =>
+                        {
+                            f.take().map(|f| f(view))
+                        }
+                        _ => None,
+                    }
+                })
+                .ok()
+                .flatten();
+            if hit.is_some() {
+                return hit;
+            }
+            let view = views_read().lookup_entry(i, generation, crate::frame::current())?;
+            if !view.is_evictable() {
+                keep_view(key, &view);
+            }
+            f.take().map(|f| f(&view))
+        }
+        CONSTANT => Some(f(&constant_of(i, generation))),
+        PLACED => {
+            let n = shape_number(i, generation);
+            let shape = match kept_shape(n) {
+                Some(shape) => shape,
+                None => {
+                    let shape = *views_read().shapes.get(n)?;
+                    keep_shape(n, shape);
+                    shape
+                }
+            };
+            Some(f(&placed_view(i, generation, shape)))
+        }
+        _ => None,
     }
 }
 

@@ -144,6 +144,9 @@ pub(super) struct Choices {
     pub borderless: bool,
     pub ray_tracing: bool,
     pub pc_quality: bool,
+    /// Auto-apply the Graphics menu's Low (Performance) quality preset once on
+    /// startup (`VICTORY_PERFORMANCE_MODE=1`, on by default).
+    pub performance_mode: bool,
     pub fast: bool,
     pub stream: bool,
     pub soft: bool,
@@ -178,6 +181,8 @@ pub(super) struct Choices {
     pub save_profile: String,
     /// Whether the first-launch optimized shader pack prompt has already been shown.
     pub shader_pack_prompted: bool,
+    /// Last shader pack GitHub release `version_id` the user dismissed with "NOT NOW".
+    pub shader_pack_dismissed: String,
     /// `NAME=value` settings with `;` between them, over all others.
     pub extra: String,
 }
@@ -276,6 +281,7 @@ impl Default for Choices {
             borderless: false,
             ray_tracing: false,
             pc_quality: true,
+            performance_mode: true,
             fast: true,
             stream: true,
             soft: true,
@@ -294,6 +300,7 @@ impl Default for Choices {
             phone_youtube: false,
             save_profile: String::new(),
             shader_pack_prompted: false,
+            shader_pack_dismissed: String::new(),
             extra: String::new(),
         }
     }
@@ -313,6 +320,7 @@ impl Choices {
         self.cap = "33.333".into();
         self.ray_tracing = false;
         self.pc_quality = false;
+        self.performance_mode = false;
         self.soft = true;
         self.log = true;
     }
@@ -438,6 +446,8 @@ impl Choices {
         c.borderless = on("borderless", c.borderless);
         c.ray_tracing = on("ray_tracing", c.ray_tracing);
         c.pc_quality = on("pc_quality", c.pc_quality);
+        // Existing FrameHarbor profiles never opted into the upstream Low preset.
+        c.performance_mode = on("performance_mode", own.is_empty() && c.performance_mode);
         c.fast = on("fast", c.fast);
         c.stream = on("stream", c.stream);
         c.soft = on("soft", c.soft);
@@ -473,6 +483,7 @@ impl Choices {
         c.phone_youtube = on("phone_youtube", c.phone_youtube);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         c.shader_pack_prompted = on("shader_pack_prompted", c.shader_pack_prompted);
+        c.shader_pack_dismissed = own.get("shader_pack_dismissed").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
@@ -505,6 +516,7 @@ impl Choices {
             ("borderless", bit(self.borderless)),
             ("ray_tracing", bit(self.ray_tracing)),
             ("pc_quality", bit(self.pc_quality)),
+            ("performance_mode", bit(self.performance_mode)),
             ("fast", bit(self.fast)),
             ("stream", bit(self.stream)),
             ("soft", bit(self.soft)),
@@ -523,6 +535,7 @@ impl Choices {
             ("phone_youtube", bit(self.phone_youtube)),
             ("save_profile", self.save_profile.as_str()),
             ("shader_pack_prompted", bit(self.shader_pack_prompted)),
+            ("shader_pack_dismissed", self.shader_pack_dismissed.as_str()),
             ("extra", self.extra.as_str()),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
@@ -665,6 +678,15 @@ impl Choices {
         if self.series_s && (eff_w, eff_h) != self.chosen_output() {
             set("VICTORY_OUTPUT", "1920x1080");
         }
+        if self.performance_mode {
+            // Remove PC_QUALITY's hardcoded VICTORY_TITLE_QUALITY binary lock so
+            // Performance mode can apply the full Low preset cleanly at startup
+            // while keeping VICTORY_SMALL_CULL / VICTORY_LOD_SCALE and leaving
+            // live F1 Graphics edits unlocked. Explicit overrides in `self.extra`
+            // still apply below.
+            out.remove("VICTORY_TITLE_QUALITY");
+            out.insert("VICTORY_PERFORMANCE_MODE".to_owned(), "1".to_owned());
+        }
         out.extend(extra(&self.extra));
         out
     }
@@ -744,6 +766,7 @@ mod tests {
         c = Choices::read(&c.own(), &c.menu("hud_shown=1\n"));
         assert!(c.series_s && c.soft && c.log && c.frameharbor_low_memory);
         assert!(!c.ultrawide && !c.framegen && !c.fsr4 && !c.ray_tracing && !c.pc_quality);
+        assert!(!c.performance_mode);
         assert_eq!(c.effective_output(), (1920, 1080));
         let settings = c.settings(false);
         for (key, value) in [
@@ -758,6 +781,17 @@ mod tests {
         assert_eq!(c.exe, "example.exe");
         assert_eq!(c.save_profile, "Example");
         assert_eq!(c.adapter, "Example GPU");
+    }
+
+    #[test]
+    fn frameharbor_existing_profiles_do_not_auto_enable_performance_mode() {
+        let old = "frameharbor_low_memory=1\npc_quality=0\n";
+        let choices = Choices::read(old, "");
+        assert!(choices.frameharbor_low_memory);
+        assert!(!choices.performance_mode);
+        let opted_in = Choices::read(&with_line(old, "performance_mode", "1"), "");
+        assert!(opted_in.performance_mode);
+        assert!(Choices::read("", "").performance_mode);
     }
 
     #[test]
@@ -835,6 +869,7 @@ mod tests {
             borderless: true,
             ray_tracing: true,
             pc_quality: false,
+            performance_mode: false,
             fast: false,
             stream: false,
             soft: false,
@@ -853,6 +888,7 @@ mod tests {
             phone_youtube: true,
             save_profile: "Testing".into(),
             shader_pack_prompted: true,
+            shader_pack_dismissed: "2@2026-12-08T01:05:00Z".into(),
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");
@@ -997,10 +1033,19 @@ mod tests {
         assert_eq!(opt["VICTORY_INPLACE"], "1");
         assert_eq!(opt["VICTORY_SMALL_CULL"], "1.35");
         assert_eq!(opt["VICTORY_LOD_SCALE"], "0.85");
-        assert!(opt["VICTORY_TITLE_QUALITY"].contains("volumetricsRaymarchQuality=0"));
+        // Performance mode is on by default: sets VICTORY_PERFORMANCE_MODE=1 and
+        // drops PC_QUALITY's hardcoded VICTORY_TITLE_QUALITY binary lock so the Low
+        // preset applies cleanly across all knobs while staying live-editable in F1.
+        assert_eq!(opt["VICTORY_PERFORMANCE_MODE"], "1");
+        assert!(!opt.contains_key("VICTORY_TITLE_QUALITY"));
+        // With Performance mode off and PC High quality on, VICTORY_TITLE_QUALITY applies.
+        let pc_only = Choices { performance_mode: false, ..Choices::default() }.settings(false);
+        assert!(!pc_only.contains_key("VICTORY_PERFORMANCE_MODE"));
+        assert!(pc_only["VICTORY_TITLE_QUALITY"].contains("volumetricsRaymarchQuality=0"));
         assert!(!opt.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
-        let stock_q = Choices { pc_quality: false, ..Choices::default() }.settings(false);
+        let stock_q = Choices { pc_quality: false, performance_mode: false, ..Choices::default() }.settings(false);
         assert!(!stock_q.contains_key("VICTORY_TITLE_QUALITY"));
+        assert!(!stock_q.contains_key("VICTORY_PERFORMANCE_MODE"));
         assert!(!stock_q.contains_key("VICTORY_SMALL_CULL"));
         assert!(!stock_q.contains_key("VICTORY_LOD_SCALE"));
         let opt_rt = Choices { ray_tracing: true, ..Choices::default() }.settings(false);

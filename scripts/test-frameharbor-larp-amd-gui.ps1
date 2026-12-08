@@ -12,6 +12,12 @@ using System;
 using System.Runtime.InteropServices;
 
 public static class FrameHarborGuiSmoke {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string className, string title);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
     [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr window);
 
@@ -38,6 +44,9 @@ try {
     $locatorFile = Join-Path $locator 'frameharbor-larp-amd-launcher.txt'
     Set-Content -LiteralPath $locatorFile -Value $wrapper -NoNewline -Encoding utf8NoBOM
 
+    # Suppress the first-run offer to download shaders in the isolated profile.
+    Set-Content -LiteralPath (Join-Path $locator 'launcher.txt') -Value 'shader_pack_prompted=1' -Encoding ascii
+
     $env:LOCALAPPDATA = $local
     $process = Start-Process -FilePath $exe -WorkingDirectory $root -WindowStyle Normal -PassThru
     $env:LOCALAPPDATA = $localBefore
@@ -48,11 +57,33 @@ try {
         if ($process.HasExited) {
             throw "FrameHarbor exited before showing Play (exit $($process.ExitCode))."
         }
-        $window = $process.MainWindowHandle
+        $window = [FrameHarborGuiSmoke]::FindWindow('ReVIctoryLauncher', 'FrameHarbor')
         if ($window -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 100 }
     } until ($window -ne [IntPtr]::Zero -or $clock.Elapsed.TotalSeconds -ge 30)
-    if ($window -eq [IntPtr]::Zero -or $process.MainWindowTitle -ne 'FrameHarbor') {
+    if ($window -eq [IntPtr]::Zero) {
         throw 'The packaged FrameHarbor Play window did not appear.'
+    }
+
+    $owner = [uint32]0
+    $null = [FrameHarborGuiSmoke]::GetWindowThreadProcessId($window, [ref]$owner)
+    if ($owner -ne $process.Id) { throw 'The Play window belongs to another process.' }
+
+    # A host without shader model 6.6 may offer to install the Agility SDK.
+    # Decline only this process's prompt, then wait for the dialog to close.
+    Start-Sleep -Milliseconds 500
+    $agilityTitle = 'D3D12 Agility SDK Required (Windows 10)'
+    $agility = [FrameHarborGuiSmoke]::FindWindow('#32770', $agilityTitle)
+    if ($agility -ne [IntPtr]::Zero) {
+        $null = [FrameHarborGuiSmoke]::GetWindowThreadProcessId($agility, [ref]$owner)
+        if ($owner -ne $process.Id -or
+            -not [FrameHarborGuiSmoke]::PostMessage($agility, 0x0111, [IntPtr]7, [IntPtr]::Zero)) {
+            throw 'Could not decline the optional Agility SDK download.'
+        }
+        $clock.Restart()
+        while ([FrameHarborGuiSmoke]::FindWindow('#32770', $agilityTitle) -eq $agility) {
+            if ($clock.Elapsed.TotalSeconds -ge 5) { throw 'The Agility SDK prompt did not close.' }
+            Start-Sleep -Milliseconds 100
+        }
     }
 
     $dpi = [FrameHarborGuiSmoke]::GetDpiForWindow($window)

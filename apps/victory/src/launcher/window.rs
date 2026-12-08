@@ -3449,7 +3449,7 @@ fn larp_amd_folder(launcher: &Path) -> Result<&Path> {
         launcher.is_file() && folder.join("bin/larp.exe").is_file() && folder.join("bin/launcher.ps1").is_file(),
         "Larp-AMD needs launcher.cmd, bin\\launcher.ps1 and bin\\larp.exe. Extract the full release ZIP first."
     );
-    Ok(folder)
+    Result::Ok(folder)
 }
 
 fn pick_larp_amd(window: HWND) -> Result<Option<PathBuf>> {
@@ -3468,7 +3468,7 @@ fn pick_larp_amd(window: HWND) -> Result<Option<PathBuf>> {
     };
     // SAFETY: the dialog borrows live UTF-16 buffers only for the duration of the call.
     if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
-        return Ok(None);
+        return Result::Ok(None);
     }
     let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
     let path = PathBuf::from(OsString::from_wide(&file[..n]));
@@ -3477,7 +3477,7 @@ fn pick_larp_amd(window: HWND) -> Result<Option<PathBuf>> {
     std::fs::create_dir_all(&saved)?;
     let location = path.to_str().ok_or_else(|| anyhow::anyhow!("The launcher path is not valid Unicode."))?;
     std::fs::write(saved.join(LARP_AMD_LOCATION), location)?;
-    Ok(Some(path))
+    Result::Ok(Some(path))
 }
 
 fn spawn_larp_amd(folder: &Path) -> Result<Child> {
@@ -3487,7 +3487,7 @@ fn spawn_larp_amd(folder: &Path) -> Result<Child> {
     anyhow::ensure!(n != 0 && n < system.len(), "Could not find the Windows system directory.");
     let cmd = PathBuf::from(OsString::from_wide(&system[..n])).join("cmd.exe");
     // Pass only fixed arguments. The picked folder never becomes shell source.
-    Ok(Command::new(cmd)
+    Result::Ok(Command::new(cmd)
         .current_dir(folder)
         .raw_arg(r"/D /V:OFF /C .\launcher.cmd")
         .creation_flags(CREATE_NEW_CONSOLE)
@@ -3503,7 +3503,7 @@ fn larp_amd_action(window: HWND, launch: bool) {
         let path = if launch && larp_amd_folder(&saved).is_ok() {
             saved
         } else {
-            let Some(path) = pick_larp_amd(window)? else { return Ok(()) };
+            let Some(path) = pick_larp_amd(window)? else { return Result::Ok(()) };
             path
         };
         if launch {
@@ -3512,7 +3512,7 @@ fn larp_amd_action(window: HWND, launch: bool) {
         } else {
             status(window, "Larp-AMD location saved. Open it from Play.");
         }
-        Ok(())
+        Result::Ok(())
     };
     if let Err(e) = run() {
         say(window, &format!("Larp-AMD: {e:#}"));

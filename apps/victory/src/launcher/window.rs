@@ -12,7 +12,7 @@ use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -3490,6 +3490,10 @@ fn spawn_larp_amd(folder: &Path) -> Result<Child> {
     Result::Ok(Command::new(cmd)
         .current_dir(folder)
         .raw_arg(r"/D /V:OFF /C .\launcher.cmd")
+        // The launcher UI detaches its console; don't inherit stale console handles.
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()?)
 }

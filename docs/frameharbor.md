@@ -146,3 +146,14 @@ shows up correctly or that the game runs faster. For a real benchmark, compare
 the same save and route with a warm cache, unchanged graphics, and frame
 generation off. Track stalls over 500 ms, peak process commit, peak working set,
 and missing or late assets. Do not treat isolated FPS readings as 1% lows.
+
+## Optional: Larp-AMD alongside FrameHarbor
+
+Extract an [official Larp-AMD release](https://github.com/iceboerg00/larp-amd/releases)
+to a separate folder on a local drive. On FrameHarbor's **Play** tab, click
+**LARP-AMD** and select that release's `launcher.cmd` the first time.
+This opens Larp-AMD's own launcher; it does not start the game automatically.
+To change the selected release, use **Settings → Gameplay & Startup → Set
+Larp-AMD Location**. The main **Launch** button still uses FrameHarbor. The two
+runtimes do not share settings, saves or compiled shader caches through this
+integration; the Larp-AMD folder location is the only thing FrameHarbor stores.

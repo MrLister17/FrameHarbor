@@ -8,8 +8,11 @@
 //! hairline telemetry strip + command bar, structured single-column AAA
 //! Settings with inline descriptions, and a dedicated Save Profiles manager.
 
-use std::ffi::c_void;
-use std::path::{Path, PathBuf};
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -22,6 +25,8 @@ use windows_sys::Win32::Graphics::GdiPlus::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
 use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW,
@@ -273,6 +278,8 @@ enum What {
     LogStats,
     ToolsLogs,
     CheckUpdates,
+    LarpAmdOpen,
+    LarpAmdBrowse,
     // Settings -> Engine & Cache
     PresetFast,
     FrameHarborLowMemory,
@@ -368,7 +375,8 @@ const WIDGETS: &[Widget] = &[
     Widget { what: What::HomeProfile, scope: Scope::Tab(Tab::Play), kind: Kind::CompactDropdown, label: "Save profile", help: "Switch active save profile right from Play (also switchable in-game via Account Picker Y).", at: [22, 518, 292, 34] },
     Widget { what: What::HomeDisplayCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Display & Upscaling", help: "Click to configure resolution, ultrawide, upscaling, frame generation, and frame cap.", at: [336, 478, 346, 94] },
     Widget { what: What::HomeHealthCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Shader & Pipeline Cache", help: "Click to inspect shader cache, game executable, or pagefile setup.", at: [682, 478, 280, 94] },
-    Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "System status", help: "Click to inspect Engine & Cache or fix any pending setup alerts.", at: [24, 578, 850, 64] },
+    Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "System status", help: "Click to inspect Engine & Cache or fix any pending setup alerts.", at: [24, 578, 672, 64] },
+    button(What::LarpAmdOpen, Scope::Tab(Tab::Play), "LARP-AMD", [708, 587, 172, 46], "Open the separately installed Larp-AMD launcher. FrameHarbor's Launch button stays unchanged."),
     button(What::HomePlay, Scope::Tab(Tab::Play), "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm previously used pipelines."),
     // --- Shared bottom command bar (Settings & Profiles) ---
     Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "System status", help: "Click to open Engine & Cache or locate the game executable.", at: [24, 578, 850, 64] },
@@ -405,6 +413,7 @@ const WIDGETS: &[Widget] = &[
     button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 413, 114, 28], "Opens the folder where run logs and launcher output are kept."),
     game_row(What::Log, Kind::Switch, "Write run logs", 404, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
     game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 450, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
+    button(What::LarpAmdBrowse, Scope::Settings(SettingsSub::Game), "SET LARP-AMD LOCATION", [710, 516, 222, 30], "Choose launcher.cmd in an extracted official Larp-AMD release. This does not start it."),
     button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 516, 156, 30], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
     // --- Settings -> Engine & Cache (Single-column engine rows + unified bottom Cache strip) ---
     button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [728, 117, 104, 28], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
@@ -963,6 +972,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         What::Shaders | What::Warm | What::WarmAll | What::ShaderPack => !BUSY.load(Ordering::Acquire),
         What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
         What::CheckUpdates => !UPDATE_CHECKING.load(Ordering::Acquire),
+        What::LarpAmdOpen | What::LarpAmdBrowse => !BUSY.load(Ordering::Acquire),
         What::OverrideClearAll => !overrides::parse_extra(&c.extra).is_empty(),
         _ => true,
     }
@@ -1685,6 +1695,9 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     c.line_argb(0, DOCK_Y, WIDTH, DOCK_Y, 1.0, HAIRLINE_ARGB);
     if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomeStatusArea) {
         draw_status_strip(c, s, n, w.at);
+    }
+    if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::LarpAmdOpen) {
+        draw_button(c, w, w.at, s, usable(w.what, &s.choices, s.cache, s.progress.is_some()), s.hot == Some(n));
     }
     if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomePlay) {
         draw_play_button(c, s, n, w);
@@ -3420,6 +3433,92 @@ fn browse(window: HWND) {
     }
 }
 
+const LARP_AMD_LOCATION: &str = "frameharbor-larp-amd-launcher.txt";
+
+fn larp_amd_folder(launcher: &Path) -> Result<&Path> {
+    // cmd.exe cannot use a UNC working directory; do not fall back to another folder.
+    let drive = matches!(launcher.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+    anyhow::ensure!(launcher.is_absolute() && drive, "Choose a folder on a local drive.");
+    anyhow::ensure!(
+        launcher.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("launcher.cmd")),
+        "Choose launcher.cmd from the extracted Larp-AMD release."
+    );
+    let folder = launcher.parent().ok_or_else(|| anyhow::anyhow!("Missing Larp-AMD folder."))?;
+    anyhow::ensure!(
+        launcher.is_file() && folder.join("bin/larp.exe").is_file() && folder.join("bin/launcher.ps1").is_file(),
+        "Larp-AMD needs launcher.cmd, bin\\launcher.ps1 and bin\\larp.exe. Extract the full release ZIP first."
+    );
+    Ok(folder)
+}
+
+fn pick_larp_amd(window: HWND) -> Result<Option<PathBuf>> {
+    let mut file = vec![0u16; 32_768];
+    let filter = wide("Larp-AMD launcher (launcher.cmd)\0launcher.cmd\0");
+    let title = wide("Select launcher.cmd from your extracted Larp-AMD release");
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: window,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: the dialog borrows live UTF-16 buffers only for the duration of the call.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return Ok(None);
+    }
+    let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    let path = PathBuf::from(OsString::from_wide(&file[..n]));
+    larp_amd_folder(&path)?;
+    let saved = home()?;
+    std::fs::create_dir_all(&saved)?;
+    let location = path.to_str().ok_or_else(|| anyhow::anyhow!("The launcher path is not valid Unicode."))?;
+    std::fs::write(saved.join(LARP_AMD_LOCATION), location)?;
+    Ok(Some(path))
+}
+
+fn spawn_larp_amd(folder: &Path) -> Result<Child> {
+    let mut system = [0u16; 1024];
+    // SAFETY: the buffer is writable for the supplied number of UTF-16 units.
+    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+    anyhow::ensure!(n != 0 && n < system.len(), "Could not find the Windows system directory.");
+    let cmd = PathBuf::from(OsString::from_wide(&system[..n])).join("cmd.exe");
+    // Pass only fixed arguments. The picked folder never becomes shell source.
+    Ok(Command::new(cmd)
+        .current_dir(folder)
+        .raw_arg(r"/D /V:OFF /C .\launcher.cmd")
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()?)
+}
+
+fn larp_amd_action(window: HWND, launch: bool) {
+    if BUSY.load(Ordering::Acquire) {
+        return;
+    }
+    let run = || -> Result<()> {
+        let saved = PathBuf::from(super::read(LARP_AMD_LOCATION));
+        let path = if launch && larp_amd_folder(&saved).is_ok() {
+            saved
+        } else {
+            let Some(path) = pick_larp_amd(window)? else { return Ok(()) };
+            path
+        };
+        if launch {
+            spawn_larp_amd(larp_amd_folder(&path)?)?;
+            status(window, "Opening the separate Larp-AMD launcher...");
+        } else {
+            status(window, "Larp-AMD location saved. Open it from Play.");
+        }
+        Ok(())
+    };
+    if let Err(e) = run() {
+        say(window, &format!("Larp-AMD: {e:#}"));
+    }
+}
+
 /// The visible widget at `(x, y)` (96-DPI logical coordinates) for `s`.
 fn under(s: &State, x: i32, y: i32) -> Option<usize> {
     WIDGETS.iter().position(|w| {
@@ -4163,6 +4262,8 @@ fn check_updates(window: HWND) {
 fn act(window: HWND, what: What) {
     let jobs = match what {
         What::Browse => return browse(window),
+        What::LarpAmdOpen => return larp_amd_action(window, true),
+        What::LarpAmdBrowse => return larp_amd_action(window, false),
         What::ProfileNew => {
             create_save_profile(window, false);
             return;
@@ -6004,6 +6105,38 @@ mod tests {
                 ReleaseDC(null_mut(), screen);
             }
         }
+    }
+
+    #[test]
+    fn frameharbor_larp_amd_uses_an_explicit_separate_release_folder() {
+        let folder = std::env::temp_dir().join(format!(
+            "frameharbor-larp-amd-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(folder.join("bin")).unwrap();
+        let cmd = folder.join("launcher.cmd");
+        let exe = folder.join("bin/larp.exe");
+        let ps1 = folder.join("bin/launcher.ps1");
+        assert!(larp_amd_folder(Path::new("launcher.cmd")).is_err());
+        assert!(larp_amd_folder(&cmd).is_err());
+        std::fs::write(&cmd, b"@echo opened>opened.txt\r\n").unwrap();
+        assert!(larp_amd_folder(&cmd).is_err());
+        std::fs::write(&exe, b"test fixture, not executed").unwrap();
+        assert!(larp_amd_folder(&cmd).is_err());
+        std::fs::write(&ps1, b"# test fixture, not executed").unwrap();
+        assert_eq!(larp_amd_folder(&cmd).unwrap(), folder.as_path());
+        assert!(larp_amd_folder(&exe).is_err());
+        assert!(spawn_larp_amd(larp_amd_folder(&cmd).unwrap()).unwrap().wait().unwrap().success());
+        let marker = folder.join("opened.txt");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "opened");
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_file(&cmd).unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::remove_file(&ps1).unwrap();
+        std::fs::remove_dir(folder.join("bin")).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
     }
 
     #[test]

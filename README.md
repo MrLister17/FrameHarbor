@@ -16,6 +16,22 @@ a measured result for this PC.
 open `FrameHarbor.exe`. No Rust toolchain is needed just to run the preview.
 It does not include the game.
 
+## Launcher tabs
+
+- **FrameHarbor**: the built-in runner, including Warm First and FrameHarbor profiles.
+- **Larp-AMD**: choose the official package's `launcher.cmd` once with **Locate Install**.
+  **Open Larp-AMD** opens its launcher so you can choose settings before playing.
+- **LarpCity**: install the [official FULL release](https://github.com/larpcity/larp/releases)
+  separately and set its game folder in `game-dir.txt`. Use **Locate Install** to choose
+  `bin/larp.exe` if it was not detected. **Play LarpCity** starts its Series S profile,
+  with logs, shader cache and save data kept in the LarpCity installation.
+
+FrameHarbor never copies or merges saves when switching tabs. To move a save to
+LarpCity, close both runners, back up their saves, and copy both `saves` and
+`storage` into LarpCity's `data/7952987A/` as described in the
+[LarpCity save migration guide](https://github.com/larpcity/larp/blob/main/docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp).
+Check that your save appears under **Load Game** before starting a new game.
+
 ## Upstream: ReVIctory
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), an independent,

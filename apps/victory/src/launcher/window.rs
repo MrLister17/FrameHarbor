@@ -191,12 +191,14 @@ const DROP_PAD: i32 = 4;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     Play,
+    LarpAmd,
+    LarpCity,
     Settings,
     Profiles,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Play, Tab::Settings, Tab::Profiles];
+    const ALL: [Tab; 5] = [Tab::Play, Tab::LarpAmd, Tab::LarpCity, Tab::Settings, Tab::Profiles];
 
     fn prev(self) -> Tab {
         let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
@@ -231,6 +233,8 @@ enum Scope {
 enum What {
     // Top bar & window controls
     TabPlay,
+    TabLarpAmd,
+    TabLarpCity,
     TabSettings,
     TabProfiles,
     GpuSelect,
@@ -280,6 +284,8 @@ enum What {
     CheckUpdates,
     LarpAmdOpen,
     LarpAmdBrowse,
+    LarpCityPlay,
+    LarpCityBrowse,
     // Settings -> Engine & Cache
     PresetFast,
     FrameHarborLowMemory,
@@ -364,9 +370,11 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
 
 const WIDGETS: &[Widget] = &[
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
-    Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
-    Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
-    Widget { what: What::TabProfiles, scope: Scope::Global, kind: Kind::Tab, label: "PROFILES", help: "Manage isolated save-game profiles for separate playthroughs or testing.", at: [430, 0, 124, 46] },
+    Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "FRAMEHARBOR", help: "Open the built-in runner and its warmup controls.", at: [192, 0, 134, 46] },
+    Widget { what: What::TabLarpAmd, scope: Scope::Global, kind: Kind::Tab, label: "LARP-AMD", help: "Open the separately installed Radeon launcher.", at: [326, 0, 118, 46] },
+    Widget { what: What::TabLarpCity, scope: Scope::Global, kind: Kind::Tab, label: "LARPCITY", help: "Play with the separately installed LarpCity runner.", at: [444, 0, 118, 46] },
+    Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Configure the built-in FrameHarbor runner.", at: [562, 0, 112, 46] },
+    Widget { what: What::TabProfiles, scope: Scope::Global, kind: Kind::Tab, label: "PROFILES", help: "Manage FrameHarbor save profiles.", at: [674, 0, 120, 46] },
     Widget { what: What::GpuSelect, scope: Scope::Global, kind: Kind::GpuPill, label: "GPU", help: "Detected GPU (NVIDIA mode is set automatically; click to switch on multi-GPU PCs). NVIDIA support is work in progress and may have bugs.", at: [794, 0, 270, 46] },
     Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1064, 0, 44, 46] },
     Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2715}", help: "Save settings and close launcher.", at: [1108, 0, 44, 46] },
@@ -376,7 +384,10 @@ const WIDGETS: &[Widget] = &[
     Widget { what: What::HomeDisplayCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Display & Upscaling", help: "Click to configure resolution, ultrawide, upscaling, frame generation, and frame cap.", at: [336, 478, 346, 94] },
     Widget { what: What::HomeHealthCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Shader & Pipeline Cache", help: "Click to inspect shader cache, game executable, or pagefile setup.", at: [682, 478, 280, 94] },
     Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "System status", help: "Click to inspect Engine & Cache or fix any pending setup alerts.", at: [24, 578, 672, 64] },
-    button(What::LarpAmdOpen, Scope::Tab(Tab::Play), "LARP-AMD", [708, 587, 172, 46], "Open the separately installed Larp-AMD launcher. FrameHarbor's Launch button stays unchanged."),
+    button(What::LarpAmdOpen, Scope::Tab(Tab::LarpAmd), "OPEN LARP-AMD", [870, 587, 254, 46], "Open the Larp-AMD launcher without changing its settings."),
+    button(What::LarpAmdBrowse, Scope::Tab(Tab::LarpAmd), "LOCATE INSTALL", [688, 587, 166, 46], "Choose launcher.cmd from the extracted Larp-AMD package."),
+    button(What::LarpCityPlay, Scope::Tab(Tab::LarpCity), "PLAY LARPCITY", [870, 587, 254, 46], "Start LarpCity in Series S mode with its own data directory."),
+    button(What::LarpCityBrowse, Scope::Tab(Tab::LarpCity), "LOCATE INSTALL", [688, 587, 166, 46], "Choose bin/larp.exe inside a configured LarpCity FULL package."),
     button(What::HomePlay, Scope::Tab(Tab::Play), "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm previously used pipelines."),
     // --- Shared bottom command bar (Settings & Profiles) ---
     Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "System status", help: "Click to open Engine & Cache or locate the game executable.", at: [24, 578, 850, 64] },
@@ -413,7 +424,6 @@ const WIDGETS: &[Widget] = &[
     button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 413, 114, 28], "Opens the folder where run logs and launcher output are kept."),
     game_row(What::Log, Kind::Switch, "Write run logs", 404, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
     game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 450, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
-    button(What::LarpAmdBrowse, Scope::Settings(SettingsSub::Game), "SET LARP-AMD LOCATION", [710, 516, 222, 30], "Choose launcher.cmd in an extracted official Larp-AMD release. This does not start it."),
     button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 516, 156, 30], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
     // --- Settings -> Engine & Cache (Single-column engine rows + unified bottom Cache strip) ---
     button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [728, 117, 104, 28], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
@@ -655,7 +665,7 @@ fn widget_visible(w: &Widget, s: &State) -> bool {
     }
     match w.scope {
         Scope::Global => true,
-        Scope::Dock => s.tab != Tab::Play,
+        Scope::Dock => matches!(s.tab, Tab::Settings | Tab::Profiles),
         Scope::Tab(t) => s.tab == t,
         Scope::Settings(sub) => s.tab == Tab::Settings && s.settings_sub == sub,
     }
@@ -972,7 +982,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         What::Shaders | What::Warm | What::WarmAll | What::ShaderPack => !BUSY.load(Ordering::Acquire),
         What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
         What::CheckUpdates => !UPDATE_CHECKING.load(Ordering::Acquire),
-        What::LarpAmdOpen | What::LarpAmdBrowse => !BUSY.load(Ordering::Acquire),
+        What::LarpAmdOpen | What::LarpAmdBrowse | What::LarpCityPlay | What::LarpCityBrowse => !BUSY.load(Ordering::Acquire),
         What::OverrideClearAll => !overrides::parse_extra(&c.extra).is_empty(),
         _ => true,
     }
@@ -1224,6 +1234,8 @@ const LINE: DRAW_TEXT_FORMAT = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 fn tab_of(what: What) -> Option<Tab> {
     match what {
         What::TabPlay => Some(Tab::Play),
+        What::TabLarpAmd => Some(Tab::LarpAmd),
+        What::TabLarpCity => Some(Tab::LarpCity),
         What::TabSettings => Some(Tab::Settings),
         What::TabProfiles => Some(Tab::Profiles),
         _ => None,
@@ -1696,9 +1708,6 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomeStatusArea) {
         draw_status_strip(c, s, n, w.at);
     }
-    if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::LarpAmdOpen) {
-        draw_button(c, w, w.at, s, usable(w.what, &s.choices, s.cache, s.progress.is_some()), s.hot == Some(n));
-    }
     if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomePlay) {
         draw_play_button(c, s, n, w);
     }
@@ -1831,7 +1840,7 @@ fn draw_row_dropdown(c: &Canvas, w: &Widget, rect: [i32; 4], value: &str, on: bo
 }
 
 fn draw_button(c: &Canvas, w: &Widget, rect: [i32; 4], s: &State, on: bool, hot: bool) {
-    let is_primary = matches!(w.what, What::ProfileNew | What::OverrideAdd);
+    let is_primary = matches!(w.what, What::ProfileNew | What::OverrideAdd | What::LarpAmdOpen | What::LarpCityPlay);
     let is_danger = matches!(w.what, What::ProfileDelete | What::ClearCaches | What::OverrideClearAll);
     let is_active_preset = (w.what == What::PresetFast && !s.choices.safe()) || (w.what == What::Safe && s.choices.safe());
     let needs_action = on
@@ -2887,6 +2896,63 @@ fn draw_dropdown_popup(c: &Canvas, d: &OpenDropdown) {
     }
 }
 
+fn draw_external_runner(c: &Canvas, s: &State) {
+    let city = s.tab == Tab::LarpCity;
+    let (name, description, badge, launch, browse) = if city {
+        ("LarpCity", "Run the separately installed LarpCity build from FrameHarbor.", "SERIES S",
+            What::LarpCityPlay, What::LarpCityBrowse)
+    } else {
+        ("Larp-AMD", "Open the Radeon launcher, then choose its settings and start the game there.", "RADEON",
+            What::LarpAmdOpen, What::LarpAmdBrowse)
+    };
+    let install = if city {
+        installed_larp_city().and_then(|exe| larp_city_folder(&exe).ok().map(Path::to_path_buf))
+    } else {
+        larp_amd_folder(Path::new(&super::read(LARP_AMD_LOCATION))).ok().map(Path::to_path_buf)
+    };
+    let linked = install.is_some();
+    let saves_present = city && install.as_ref().is_some_and(|root| {
+        ["saves", "storage"].iter().all(|folder| root.join("data/7952987A").join(folder).is_dir())
+    });
+    c.text("EXTERNAL RUNNER", [42, 77, 520, 22], 12, 700, ACCENT, LINE);
+    c.text(name, [42, 109, 750, 62], 45, 700, INK, LINE);
+    c.text(description, [44, 182, 880, 28], 17, 400, SUBTEXT, LINE);
+    c.slate_panel([960, 119, 148, 34], PANEL_BG_ARGB, BORDER_CRISP_ARGB);
+    c.text(badge, [960, 119, 148, 34], 13, 700, ACCENT, LINE | DT_CENTER);
+    c.slate_panel([42, 252, 658, 164], PANEL_BG_ARGB, BORDER_CRISP_ARGB);
+    c.slate_panel([718, 252, 390, 164], PANEL_BG_ARGB, BORDER_CRISP_ARGB);
+    c.text("INSTALLATION", [62, 270, 610, 24], 11, 700, DIM, LINE);
+    c.text(if linked { "Linked" } else { "Not linked" }, [62, 307, 610, 32], 24, 700, if linked { GOOD } else { INK }, LINE);
+    if let Some(root) = &install {
+        c.text(&root.to_string_lossy(), [62, 359, 610, 26], 13, 400, SUBTEXT, LINE);
+    } else {
+        c.text("Use Locate Install to select your extracted release.", [62, 359, 610, 26], 14, 400, SUBTEXT, LINE);
+    }
+    c.text("SAVE DATA", [738, 270, 350, 24], 11, 700, DIM, LINE);
+    let save_title = if saves_present { "Save folders found" } else { "Separate saves" };
+    c.text(save_title, [738, 307, 350, 32], 24, 700, INK, LINE);
+    c.text(if city { "Uses the saves in your LarpCity install." } else { "Uses the saves in your Larp-AMD install." },
+        [738, 359, 350, 26], 14, 400, SUBTEXT, LINE);
+    c.text(if city { "Check Load Game to confirm imported saves. The first run may compile shaders." }
+        else { "FrameHarbor graphics settings and save profiles do not apply to this runner." },
+        [44, 448, 1060, 30], 15, 400, SUBTEXT, LINE);
+    c.fill_rect_argb([0, DOCK_Y, WIDTH, DOCK_H], DOCK_BAR_ARGB);
+    c.line_argb(0, DOCK_Y, WIDTH, DOCK_Y, 1.0, HAIRLINE_ARGB);
+    let note: &str = if (city && (s.status.starts_with("LarpCity ") || s.status.starts_with("Starting LarpCity")))
+        || (!city && (s.status.starts_with("Larp-AMD ") || s.status.starts_with("Opening the separate Larp-AMD")))
+    {
+        &s.status
+    } else if city {
+        "LarpCity keeps its own shader cache and settings."
+    } else {
+        "Settings are managed in the Larp-AMD launcher."
+    };
+    c.text(note, [44, 589, 620, 40], 14, 400, SUBTEXT, LINE);
+    for (n, w) in WIDGETS.iter().enumerate().filter(|(_, w)| w.what == launch || w.what == browse) {
+        draw_button(c, w, w.at, s, usable(w.what, &s.choices, s.cache, s.progress.is_some()), s.hot == Some(n));
+    }
+}
+
 fn draw(c: &Canvas, s: &State) {
     let a = assets();
     if s.tab == Tab::Play && a.background != 0 {
@@ -2897,6 +2963,7 @@ fn draw(c: &Canvas, s: &State) {
 
     match s.tab {
         Tab::Play => draw_play_hub(c, s, a),
+        Tab::LarpAmd | Tab::LarpCity => draw_external_runner(c, s),
         Tab::Settings => {
             draw_settings(c, s);
             draw_bottom_dock(c, s);
@@ -3452,10 +3519,10 @@ fn larp_amd_folder(launcher: &Path) -> Result<&Path> {
     Result::Ok(folder)
 }
 
-fn pick_larp_amd(window: HWND) -> Result<Option<PathBuf>> {
+fn pick_runner_file(window: HWND, filter: &str, title: &str) -> Option<PathBuf> {
     let mut file = vec![0u16; 32_768];
-    let filter = wide("Larp-AMD launcher (launcher.cmd)\0launcher.cmd\0");
-    let title = wide("Select launcher.cmd from your extracted Larp-AMD release");
+    let filter = wide(filter);
+    let title = wide(title);
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: window,
@@ -3468,10 +3535,17 @@ fn pick_larp_amd(window: HWND) -> Result<Option<PathBuf>> {
     };
     // SAFETY: the dialog borrows live UTF-16 buffers only for the duration of the call.
     if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
-        return Result::Ok(None);
+        return None;
     }
     let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-    let path = PathBuf::from(OsString::from_wide(&file[..n]));
+    Some(PathBuf::from(OsString::from_wide(&file[..n])))
+}
+
+fn pick_larp_amd(window: HWND) -> Result<Option<PathBuf>> {
+    let Some(path) = pick_runner_file(
+        window, "Larp-AMD launcher (launcher.cmd)\0launcher.cmd\0",
+        "Select launcher.cmd from your extracted Larp-AMD release",
+    ) else { return Result::Ok(None) };
     larp_amd_folder(&path)?;
     let saved = home()?;
     std::fs::create_dir_all(&saved)?;
@@ -3514,12 +3588,109 @@ fn larp_amd_action(window: HWND, launch: bool) {
             spawn_larp_amd(larp_amd_folder(&path)?)?;
             status(window, "Opening the separate Larp-AMD launcher...");
         } else {
-            status(window, "Larp-AMD location saved. Open it from Play.");
+            status(window, "Larp-AMD location saved.");
         }
         Result::Ok(())
     };
     if let Err(e) = run() {
         say(window, &format!("Larp-AMD: {e:#}"));
+    }
+}
+
+const LARP_CITY_LOCATION: &str = "frameharbor-larpcity-runner.txt";
+static LARP_CITY_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+
+fn larp_city_folder(exe: &Path) -> Result<&Path> {
+    let local = matches!(exe.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+    let bin = exe.parent().filter(|p| p.ends_with("bin"));
+    anyhow::ensure!(local && exe.is_absolute() && exe.ends_with("larp.exe") && exe.is_file(),
+        "Choose bin/larp.exe in the extracted LarpCity release on a local drive.");
+    let root = bin.and_then(Path::parent).ok_or_else(|| anyhow::anyhow!("Choose bin/larp.exe."))?;
+    anyhow::ensure!(root.join("series-s.cmd").is_file() && root.join("bin/shader-replace").is_dir()
+        && root.join("bin/fsr").is_dir() && !root.join("bin/launcher.ps1").is_file(),
+        "This is not a LarpCity FULL install. Choose LarpCity, not Larp-AMD.");
+    Result::Ok(root)
+}
+
+fn installed_larp_city() -> Option<PathBuf> {
+    let saved = super::read(LARP_CITY_LOCATION);
+    if !saved.is_empty() {
+        let exe = PathBuf::from(saved);
+        return larp_city_folder(&exe).is_ok().then_some(exe);
+    }
+    let programs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs");
+    ["LarpCity/Larp", "LarpCity-1.3.0-AMD/Larp"].into_iter()
+        .map(|folder| programs.join(folder).join("bin/larp.exe"))
+        .find(|exe| larp_city_folder(exe).is_ok())
+}
+
+fn larp_city_game(root: &Path) -> Result<PathBuf> {
+    let configured = std::fs::read_to_string(root.join("game-dir.txt"))
+        .map_err(|_| anyhow::anyhow!("LarpCity has no game folder set. Configure its game-dir.txt first."))?;
+    let folder = PathBuf::from(configured.trim_start_matches('\u{feff}').lines().next().unwrap_or("").trim());
+    let game = folder.join("game_scarlett_master.exe");
+    anyhow::ensure!(folder.is_absolute() && game.is_file(),
+        "LarpCity's configured game folder is unavailable. Check game-dir.txt.");
+    Result::Ok(game)
+}
+
+fn larp_city_command(exe: &Path, root: &Path, game: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command.current_dir(root);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("LARP_") {
+            command.env_remove(key);
+        }
+    }
+    command.env("LARP_DATA_DIR", root.join("data"))
+        .env("LARP_CACHE_DIR", root.join("cache"))
+        .env("LARP_SHADER_REPLACE", root.join("bin/shader-replace"))
+        .env("LARP_FSR_PATH", root.join("bin/fsr"))
+        .env("LARP_PROMPTS", "auto")
+        .env("LARP_FRAME_RATE", "60")
+        .arg("run").arg(game).args(["--execute", "--console", "series-s"])
+        .stdin(Stdio::null())
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    command
+}
+
+fn larp_city_action(window: HWND, launch: bool) {
+    if BUSY.load(Ordering::Acquire) { return; }
+    let run = || -> Result<()> {
+        let exe = if let Some(exe) = launch.then(installed_larp_city).flatten() {
+            exe
+        } else {
+            let Some(exe) = pick_runner_file(window, "LarpCity runner (larp.exe)\0larp.exe\0",
+                "Select bin/larp.exe inside your LarpCity FULL release") else { return Result::Ok(()) };
+            larp_city_folder(&exe)?;
+            let saved = home()?;
+            std::fs::create_dir_all(&saved)?;
+            std::fs::write(saved.join(LARP_CITY_LOCATION), exe.to_str().ok_or_else(|| anyhow::anyhow!("Invalid launcher path."))?)?;
+            exe
+        };
+        if !launch {
+            status(window, "LarpCity location saved.");
+            return Result::Ok(());
+        }
+        let root = larp_city_folder(&exe)?;
+        let game = larp_city_game(root)?;
+        let mut child = LARP_CITY_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = child.as_mut() {
+            anyhow::ensure!(active.try_wait()?.is_some(), "LarpCity is already running.");
+        }
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs)?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+        let log = logs.join(format!("frameharbor-{stamp}.log"));
+        let out = std::fs::OpenOptions::new().append(true).create_new(true).open(&log)?;
+        *child = Some(larp_city_command(&exe, root, &game)
+            .stdout(Stdio::from(out.try_clone()?)).stderr(Stdio::from(out)).spawn()?);
+        status(window, "Starting LarpCity...");
+        Result::Ok(())
+    };
+    if let Err(e) = run() {
+        say(window, &format!("LarpCity: {e:#}"));
     }
 }
 
@@ -4268,6 +4439,8 @@ fn act(window: HWND, what: What) {
         What::Browse => return browse(window),
         What::LarpAmdOpen => return larp_amd_action(window, true),
         What::LarpAmdBrowse => return larp_amd_action(window, false),
+        What::LarpCityPlay => return larp_city_action(window, true),
+        What::LarpCityBrowse => return larp_city_action(window, false),
         What::ProfileNew => {
             create_save_profile(window, false);
             return;
@@ -4929,7 +5102,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 return 0;
             }
             if !BUSY.load(Ordering::Acquire) {
-                act(window, What::HomePlay);
+                let action = with(|s| match s.tab {
+                    Tab::LarpAmd => What::LarpAmdOpen,
+                    Tab::LarpCity => What::LarpCityPlay,
+                    _ => What::HomePlay,
+                }).unwrap_or(What::HomePlay);
+                act(window, action);
             }
             0
         }
@@ -6067,6 +6245,17 @@ mod tests {
         assert!(drop_state.open_dropdown.is_some());
         scenarios.push(("dropdown_open", drop_state));
 
+        for (name, tab, open, other) in [
+            ("larp_amd", Tab::LarpAmd, What::LarpAmdOpen, What::LarpCityPlay),
+            ("larp_city", Tab::LarpCity, What::LarpCityPlay, What::LarpAmdOpen),
+        ] {
+            let mut state = scenarios[0].1.clone_for_test();
+            state.tab = tab;
+            let idx = under(&state, 1000, 610).expect("external primary action");
+            assert_eq!(WIDGETS[idx].what, open);
+            assert!(!WIDGETS.iter().any(|w| (w.what == other || w.what == What::DockPlay) && widget_visible(w, &state)));
+            scenarios.push((name, state));
+        }
         for (name, st) in scenarios {
             // SAFETY: headless 32-bit DIB render via exact `draw()` path.
             unsafe {
@@ -6141,6 +6330,38 @@ mod tests {
         std::fs::remove_file(&ps1).unwrap();
         std::fs::remove_dir(folder.join("bin")).unwrap();
         std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn frameharbor_larpcity_uses_its_own_game_path_and_save_root() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("frameharbor City fixture {stamp}"));
+        let bin = root.join("bin");
+        let game_dir = root.join("fixture game");
+        for folder in [bin.join("fsr"), bin.join("shader-replace"), game_dir.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let exe = bin.join("larp.exe");
+        std::fs::write(&exe, b"fixture; never executed").unwrap();
+        assert!(larp_city_folder(&exe).is_err());
+        std::fs::write(root.join("series-s.cmd"), b"fixture; never executed").unwrap();
+        assert_eq!(larp_city_folder(&exe).unwrap(), root);
+        assert!(larp_city_game(&root).is_err());
+        let game = game_dir.join("game_scarlett_master.exe");
+        std::fs::write(&game, b"fixture; never executed").unwrap();
+        std::fs::write(root.join("game-dir.txt"), format!("\u{feff}{}\r\n", game_dir.display())).unwrap();
+        assert_eq!(larp_city_game(&root).unwrap(), game);
+        let command = larp_city_command(&exe, &root, &game);
+        assert_eq!(command.get_program(), exe.as_os_str());
+        assert_eq!(command.get_current_dir(), Some(root.as_path()));
+        assert_eq!(command.get_args().nth(1), Some(game.as_os_str()));
+        let env = |name| command.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
+        assert_eq!(env("LARP_DATA_DIR"), Some(root.join("data").as_os_str()));
+        assert_eq!(env("LARP_CACHE_DIR"), Some(root.join("cache").as_os_str()));
+        assert!(!root.join("data").exists()); // Building the command never writes to either save directory.
+        std::fs::write(bin.join("launcher.ps1"), b"fixture for Larp-AMD").unwrap();
+        assert!(larp_city_folder(&exe).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
